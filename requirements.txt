@@ -1,4 +1,4 @@
-streamlit>=1.36
+streamlit>=1.50
 pymupdf
 pdf2docx
 python-pptx

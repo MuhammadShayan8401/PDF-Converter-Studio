@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import time
+from collections.abc import Callable
 import zipfile
 
 import streamlit as st
@@ -55,8 +56,9 @@ def add(tool: str, files: list[tuple[str, bytes]]) -> None:
         entries.pop()
 
 
-def render() -> None:
-    st.header("🕘  History")
+def render(on_edit: Callable[[str, bytes], None] | None = None) -> None:
+    """on_edit(name, data), when given, adds an Edit button to every PDF in the list."""
+    st.header(":material/history: History")
     entries = _entries()
     if not entries:
         st.info("Nothing here yet. Files you convert, edit or redact in this session will appear "
@@ -66,7 +68,7 @@ def render() -> None:
     total = sum(len(b) for e in entries for _, b in e["files"])
     c1.caption(f"{len(entries)} result(s) · {human(total)} kept in memory for this session only "
                f"(oldest are dropped beyond {human(MAX_BYTES)}).")
-    if c2.button("Clear all", use_container_width=True):
+    if c2.button("Clear all", icon=":material/delete_sweep:", width="stretch"):
         st.session_state["history"] = []
         st.rerun()
 
@@ -75,18 +77,22 @@ def render() -> None:
         title = f"{e['time']} · {e['tool']} · {len(e['files'])} file(s) · {human(size)}"
         with st.expander(title, expanded=e is entries[0]):
             for i, (name, data) in enumerate(e["files"]):
-                a, b = st.columns([5, 2])
+                a, b, c = st.columns([5, 2, 2])
                 a.write(f"**{name}**  \n{human(len(data))}")
-                b.download_button("⬇️ Download", data, name, mime_for(name),
-                                  key=f"h_{e['id']}_{i}", use_container_width=True)
+                b.download_button("Download", data, name, mime_for(name), icon=":material/download:",
+                                  key=f"h_{e['id']}_{i}", width="stretch")
+                if on_edit and name.lower().endswith(".pdf"):
+                    if c.button("Edit", icon=":material/edit_document:", key=f"he_{e['id']}_{i}",
+                                width="stretch"):
+                        on_edit(name.rsplit("/", 1)[-1], data)
             r1, r2, _ = st.columns([2, 2, 3])
             if len(e["files"]) > 1:
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
                     for n, d in e["files"]:
                         z.writestr(n, d)
-                r1.download_button("⬇️ All as ZIP", buf.getvalue(), "files.zip", MIME["zip"],
-                                   key=f"hz_{e['id']}", use_container_width=True)
-            if r2.button("🗑️ Remove", key=f"hd_{e['id']}", use_container_width=True):
+                r1.download_button("All as ZIP", buf.getvalue(), "files.zip", MIME["zip"],
+                                   icon=":material/folder_zip:", key=f"hz_{e['id']}", width="stretch")
+            if r2.button("Remove", icon=":material/delete:", key=f"hd_{e['id']}", width="stretch"):
                 entries.remove(e)
                 st.rerun()

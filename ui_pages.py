@@ -16,26 +16,19 @@ import session_store
 # --------------------------------------------------------------------------- #
 # Landing page
 # --------------------------------------------------------------------------- #
-def split_label(label: str) -> tuple[str, str]:
-    icon, _, title = label.strip().partition(" ")
-    return icon, title.strip()
-
-
-def home(groups: dict[str, list[tuple[str, str]]], goto: Callable[[str], None]) -> None:
-    st.markdown("# 📄 PDF Converter Studio")
+def home(sections: dict[str, list[dict]]) -> None:
+    """Landing page. `sections` maps a group title to cards: {page, title, icon, desc}."""
+    st.title("PDF Converter Studio")
     st.caption("Convert, edit, redact, OCR and chat with your PDFs - all in one place. Pick a tool to start.")
-    for title, tools in groups.items():
+    for title, tools in sections.items():
         st.markdown(f'<div class="group-title">{title}</div>', unsafe_allow_html=True)
         for row in range(0, len(tools), 4):
             cols = st.columns(4)
-            for col, (label, desc) in zip(cols, tools[row:row + 4]):
-                icon, name = split_label(label)
+            for col, t in zip(cols, tools[row:row + 4]):
                 with col.container(border=True):
-                    st.markdown(f"<div class='card-icon'>{icon}</div>", unsafe_allow_html=True)
-                    st.markdown(f"**{name}**")
-                    st.caption(desc)
-                    st.button("Open", key=f"card_{label}", on_click=goto, args=(label,),
-                              use_container_width=True)
+                    st.markdown(f"##### :material/{t['icon']}: {t['title']}")
+                    st.caption(t["desc"])
+                    st.page_link(t["page"], label="Open", icon=":material/arrow_forward:", width="stretch")
         st.write("")
 
 
@@ -87,14 +80,14 @@ def show_thumbs(files: list, per_row: int = 6) -> None:
         cols = st.columns(per_row)
         for col, (i, f) in zip(cols, list(enumerate(files, 1))[start:start + per_row]):
             name = f.name if len(f.name) <= 20 else f.name[:17] + "…"
-            col.image(file_thumb(f.name, f.getvalue()), caption=f"{i}. {name}", use_container_width=True)
+            col.image(file_thumb(f.name, f.getvalue()), caption=f"{i}. {name}", width="stretch")
 
 
 # --------------------------------------------------------------------------- #
 # Metadata editor
 # --------------------------------------------------------------------------- #
 def metadata_tool() -> None:
-    st.header("🏷️  Edit metadata")
+    st.header(":material/sell: Edit metadata")
     st.write("Change the title, author, subject and keywords stored inside a PDF - or strip all metadata "
              "before sharing.")
     f = st.file_uploader("PDF file", type=["pdf"], key="meta_up")
@@ -104,7 +97,7 @@ def metadata_tool() -> None:
     sig = f"{f.name}:{f.size}"
     md = P.get_metadata(data)
     st.caption(f"{md['pages']} page(s) · created {md.get('creationDate') or '-'} · "
-               f"modified {md.get('modDate') or '-'}" + (" · 🔒 encrypted" if md["encrypted"] else ""))
+               f"modified {md.get('modDate') or '-'}" + (" · encrypted" if md["encrypted"] else ""))
     c1, c2 = st.columns(2)
     vals = {
         "title": c1.text_input("Title", md.get("title", ""), key=f"mt_{sig}"),
@@ -116,7 +109,7 @@ def metadata_tool() -> None:
         "producer": c2.text_input("Producer", md.get("producer", ""), key=f"mp_{sig}"),
     }
     clear = st.checkbox("Remove ALL metadata instead (including XMP data)", key=f"mx_{sig}")
-    if st.button("Save changes", type="primary"):
+    if st.button("Save changes", type="primary", icon=":material/save:"):
         try:
             out = P.set_metadata(data, vals, clear_all=clear)
             name = f"{f.name.rsplit('.', 1)[0]}_metadata.pdf"
@@ -127,7 +120,8 @@ def metadata_tool() -> None:
     out = st.session_state.get("meta_out")
     if out and out["sig"] == sig:
         st.success("Metadata updated.")
-        st.download_button("⬇️ Download PDF", out["data"], out["name"], "application/pdf", type="primary")
+        st.download_button("Download PDF", out["data"], out["name"], "application/pdf", type="primary",
+                           icon=":material/download:")
 
 
 # --------------------------------------------------------------------------- #
@@ -160,7 +154,7 @@ def _ai_items(cfg: dict, data: bytes, instruction: str, bar) -> dict[int, list[s
 
 
 def redact_tool() -> None:
-    st.header("🕶️  Redact PDF")
+    st.header(":material/visibility_off: Redact PDF")
     st.write("Permanently black out sensitive text. Redaction **removes** the text from the file - it "
              "isn't just covered by a black box.")
     f = st.file_uploader("PDF file", type=["pdf"], key="red_up")
@@ -182,24 +176,24 @@ def redact_tool() -> None:
     with c2:
         presets = st.multiselect("Detect common patterns", list(P.PRESETS),
                                  help="Matched locally - nothing leaves your computer.")
-        use_ai = st.checkbox("✨ Describe what to hide (Gemini)")
+        use_ai = st.checkbox("Describe what to hide with Gemini")
         instruction = ""
         if use_ai:
             instruction = st.text_input("What should be hidden?",
                                         value="all phone numbers and email addresses")
-            st.caption("⚠️ The text of each page is sent to Google's Gemini API. Don't use it for "
+            st.caption("The text of each page is sent to Google's Gemini API. Don't use it for "
                        "documents that must not leave your machine.")
         scrub = st.checkbox("Also remove metadata", value=True)
 
     cfg = ai_tools.gemini_settings() if use_ai else None
     if use_ai and cfg is None:
-        st.info("👈 Add your Gemini API key in the sidebar to use AI detection.")
+        st.error(ai_tools.NO_KEY_HELP, icon=":material/key_off:")
 
     state = st.session_state.get("redact")
     if state and state["sig"] != sig:
         state = None
 
-    if st.button("🔎 Find matches", type="primary"):
+    if st.button("Find matches", type="primary", icon=":material/search:"):
         terms = [t for t in terms_txt.splitlines() if t.strip()]
         if not (terms or presets or (use_ai and cfg)):
             st.error("Enter at least one term, pick a pattern, or describe what to hide.")
@@ -232,7 +226,7 @@ def redact_tool() -> None:
         state["default"], state["ver"] = False, state["ver"] + 1
     df = pd.DataFrame({"Redact": state["default"], "Page": [m["page"] for m in matches],
                        "Text": [m["text"] for m in matches], "Source": [m["source"] for m in matches]})
-    edited = st.data_editor(df, hide_index=True, use_container_width=True,
+    edited = st.data_editor(df, hide_index=True, width="stretch",
                             disabled=["Page", "Text", "Source"], key=f"red_editor_{sig}_{state['ver']}")
     chosen = [m for m, keep in zip(matches, edited["Redact"]) if keep]
 
@@ -241,7 +235,7 @@ def redact_tool() -> None:
     st.image(P.preview_boxes(data, pv, [m["rect"] for m in chosen if m["page"] == pv]), width=480,
              caption="Red boxes = will be blacked out")
 
-    if st.button(f"⚫ Redact {len(chosen)} item(s)", type="primary", disabled=not chosen):
+    if st.button(f"Redact {len(chosen)} item(s)", type="primary", icon=":material/ink_eraser:", disabled=not chosen):
         try:
             out = P.apply_redactions(data, chosen, scrub=scrub)
             left = P.remaining(out, [m["text"] for m in chosen])
@@ -259,8 +253,8 @@ def redact_tool() -> None:
         else:
             st.warning(f"Redacted {res['n']} item(s), but {res['left']} string(s) still appear in the "
                        "text layer (e.g. split across lines). Review the file before sharing.")
-        st.download_button("⬇️ Download redacted PDF", res["data"], res["name"], "application/pdf",
-                           type="primary")
+        st.download_button("Download redacted PDF", res["data"], res["name"], "application/pdf",
+                           type="primary", icon=":material/download:")
 
 
 # --------------------------------------------------------------------------- #
@@ -315,24 +309,24 @@ def _tab_pages(state: dict, cur: bytes, n: int) -> None:
     for start in range(0, len(thumbs), per_row):
         cols = st.columns(per_row)
         for col, i in zip(cols, range(start, min(start + per_row, len(thumbs)))):
-            col.image(thumbs[i], use_container_width=True)
+            col.image(thumbs[i], width="stretch")
             col.checkbox(f"Page {i + 1}", key=f"sel_{state['n']}_{i + 1}")
     selected = [i for i in range(1, n + 1) if st.session_state.get(f"sel_{state['n']}_{i}")]
     st.write(f"**{len(selected)}** selected")
     a, b, c, d = st.columns(4)
     try:
-        if a.button("🗑️ Delete", disabled=not selected, use_container_width=True):
+        if a.button("Delete", icon=":material/delete:", disabled=not selected, width="stretch"):
             _push(state, P.delete_pages(cur, selected))
-        if b.button("⟲ Rotate left", disabled=not selected, use_container_width=True):
+        if b.button("Rotate left", icon=":material/rotate_left:", disabled=not selected, width="stretch"):
             _push(state, P.rotate_pages(cur, selected, -90))
-        if c.button("⟳ Rotate right", disabled=not selected, use_container_width=True):
+        if c.button("Rotate right", icon=":material/rotate_right:", disabled=not selected, width="stretch"):
             _push(state, P.rotate_pages(cur, selected, 90))
-        if d.button("✂️ Keep only these", disabled=not selected, use_container_width=True):
+        if d.button("Keep only these", icon=":material/content_cut:", disabled=not selected, width="stretch"):
             _push(state, P.keep_pages(cur, selected))
     except ValueError as e:
         st.error(str(e))
 
-    with st.expander("↕️ Reorder pages (drag & drop)"):
+    with st.expander(":material/swap_vert: Reorder pages (drag & drop)"):
         try:
             from streamlit_sortables import sort_items
             labels = [f"Page {i}" for i in range(1, n + 1)]
@@ -343,7 +337,7 @@ def _tab_pages(state: dict, cur: bytes, n: int) -> None:
         except ImportError:
             st.info("Install `streamlit-sortables` for drag-and-drop reordering.")
 
-    with st.expander("➕ Insert blank page / append PDFs"):
+    with st.expander(":material/note_add: Insert blank page / append PDFs"):
         x, y = st.columns(2)
         after = int(x.number_input("Insert a blank page after page", 0, n, n, key=f"blank_{state['n']}"))
         if x.button("Insert blank page"):
@@ -450,16 +444,28 @@ def _tab_stamp(state: dict, cur: bytes, n: int) -> None:
 
 
 def edit_tool() -> None:
-    st.header("✏️  Edit PDF")
+    st.header(":material/edit_document: Edit PDF")
     st.write("Reorder, delete and rotate pages, add text, images and watermarks, fix existing text, "
-             "highlight passages - with undo.")
+             "highlight passages - with undo. Works on any PDF, including one you just converted.")
     f = st.file_uploader("PDF file", type=["pdf"], key="edit_up")
-    if not f:
+    handoff = st.session_state.get("edit_handoff")
+    if f:
+        src_name, raw = f.name, f.getvalue()
+    elif handoff:
+        src_name, raw = handoff["name"], handoff["data"]
+        i1, i2 = st.columns([5, 1], vertical_alignment="center")
+        i1.info(f"Editing **{src_name}** from your last conversion. Upload another PDF above to "
+                "work on a different file.", icon=":material/edit_document:")
+        if i2.button("Close file", icon=":material/close:", width="stretch"):
+            st.session_state.pop("edit_handoff", None)
+            st.session_state.pop("edit", None)
+            st.rerun()
+    else:
         return
-    key = f"{f.name}:{f.size}"
+    key = f"{src_name}:{len(raw)}"
     state = st.session_state.get("edit")
     if not state or state["key"] != key:
-        state = {"key": key, "name": f.name, "versions": [f.getvalue()], "n": 0}
+        state = {"key": key, "name": src_name, "versions": [raw], "n": 0}
         st.session_state["edit"] = state
     cur = state["versions"][-1]
     try:
@@ -471,8 +477,9 @@ def edit_tool() -> None:
     if msg := st.session_state.pop("edit_msg", None):
         st.success(msg)
 
-    t1, t2, t3, t4, t5 = st.tabs(["📄 Pages", "➕ Add text / image", "🔁 Replace text",
-                                  "🖍️ Highlight", "💧 Watermark & numbers"])
+    t1, t2, t3, t4, t5 = st.tabs([":material/grid_view: Pages", ":material/add_photo_alternate: Add text / image",
+                                  ":material/find_replace: Replace text", ":material/border_color: Highlight",
+                                  ":material/branding_watermark: Watermark & numbers"])
     with t1:
         _tab_pages(state, cur, n)
     with t2:
@@ -487,17 +494,18 @@ def edit_tool() -> None:
     st.divider()
     a, b, c, d = st.columns([1, 1, 2, 2])
     changed = len(state["versions"]) > 1
-    if a.button("↩️ Undo", disabled=not changed, use_container_width=True):
+    if a.button("Undo", icon=":material/undo:", disabled=not changed, width="stretch"):
         state["versions"].pop()
         state["n"] += 1
         st.rerun()
-    if b.button("⟲ Reset", disabled=not changed, use_container_width=True,
+    if b.button("Reset", icon=":material/restart_alt:", disabled=not changed, width="stretch",
                 help="Go back to the original file"):
         state["versions"] = state["versions"][:1]
         state["n"] += 1
         st.rerun()
     c.caption(f"{n} page(s) · {len(state['versions']) - 1} change(s) · {session_store.human(len(cur))}")
-    name = f"{f.name.rsplit('.', 1)[0]}_edited.pdf"
-    d.download_button("⬇️ Download edited PDF", cur, name, "application/pdf", type="primary",
+    name = f"{src_name.rsplit('.', 1)[0]}_edited.pdf"
+    d.download_button("Download edited PDF", cur, name, "application/pdf", type="primary",
+                      icon=":material/download:",
                       on_click=session_store.add, args=("Edit PDF", [(name, cur)]),
-                      use_container_width=True)
+                      width="stretch")
