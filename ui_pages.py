@@ -1,0 +1,503 @@
+"""Streamlit pages: landing page, file thumbnails, metadata editor, redaction and PDF editor."""
+from __future__ import annotations
+
+import io
+from collections.abc import Callable
+
+import fitz  # PyMuPDF
+import pandas as pd
+import streamlit as st
+from PIL import Image, ImageDraw, ImageFont
+
+import ai_tools
+import pdf_tools as P
+import session_store
+
+# --------------------------------------------------------------------------- #
+# Landing page
+# --------------------------------------------------------------------------- #
+def split_label(label: str) -> tuple[str, str]:
+    icon, _, title = label.strip().partition(" ")
+    return icon, title.strip()
+
+
+def home(groups: dict[str, list[tuple[str, str]]], goto: Callable[[str], None]) -> None:
+    st.markdown("# 📄 PDF Converter Studio")
+    st.caption("Convert, edit, redact, OCR and chat with your PDFs - all in one place. Pick a tool to start.")
+    for title, tools in groups.items():
+        st.markdown(f'<div class="group-title">{title}</div>', unsafe_allow_html=True)
+        for row in range(0, len(tools), 4):
+            cols = st.columns(4)
+            for col, (label, desc) in zip(cols, tools[row:row + 4]):
+                icon, name = split_label(label)
+                with col.container(border=True):
+                    st.markdown(f"<div class='card-icon'>{icon}</div>", unsafe_allow_html=True)
+                    st.markdown(f"**{name}**")
+                    st.caption(desc)
+                    st.button("Open", key=f"card_{label}", on_click=goto, args=(label,),
+                              use_container_width=True)
+        st.write("")
+
+
+# --------------------------------------------------------------------------- #
+# Thumbnails for the file-order list
+# --------------------------------------------------------------------------- #
+_TILE_COLORS = {"doc": "#2B579A", "docx": "#2B579A", "odt": "#2B579A", "rtf": "#2B579A",
+                "ppt": "#D24726", "pptx": "#D24726", "odp": "#D24726",
+                "xls": "#217346", "xlsx": "#217346", "ods": "#217346", "csv": "#217346"}
+
+
+def file_thumb(name: str, data: bytes) -> bytes:
+    cache = st.session_state.setdefault("_thumbs", {})
+    key = (name, len(data))
+    if key in cache:
+        return cache[key]
+    ext = name.rsplit(".", 1)[-1].lower()
+    png = None
+    try:
+        if ext == "pdf":
+            png = fitz.open(stream=data, filetype="pdf")[0].get_pixmap(dpi=36, alpha=False).tobytes("png")
+        elif ext in ("jpg", "jpeg", "png", "webp", "bmp", "gif"):
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            im.thumbnail((160, 200))
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            png = buf.getvalue()
+    except Exception:  # noqa: BLE001
+        png = None
+    if png is None:  # coloured tile with the extension
+        im = Image.new("RGB", (150, 190), _TILE_COLORS.get(ext, "#6b7280"))
+        d = ImageDraw.Draw(im)
+        try:
+            font = ImageFont.load_default(size=36)
+        except TypeError:
+            font = ImageFont.load_default()
+        d.text((75, 95), ext.upper(), fill="white", font=font, anchor="mm")
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        png = buf.getvalue()
+    cache[key] = png
+    return png
+
+
+def show_thumbs(files: list, per_row: int = 6) -> None:
+    """Numbered thumbnail strip, in the current processing order."""
+    st.caption("Order preview")
+    for start in range(0, len(files), per_row):
+        cols = st.columns(per_row)
+        for col, (i, f) in zip(cols, list(enumerate(files, 1))[start:start + per_row]):
+            name = f.name if len(f.name) <= 20 else f.name[:17] + "…"
+            col.image(file_thumb(f.name, f.getvalue()), caption=f"{i}. {name}", use_container_width=True)
+
+
+# --------------------------------------------------------------------------- #
+# Metadata editor
+# --------------------------------------------------------------------------- #
+def metadata_tool() -> None:
+    st.header("🏷️  Edit metadata")
+    st.write("Change the title, author, subject and keywords stored inside a PDF - or strip all metadata "
+             "before sharing.")
+    f = st.file_uploader("PDF file", type=["pdf"], key="meta_up")
+    if not f:
+        return
+    data = f.getvalue()
+    sig = f"{f.name}:{f.size}"
+    md = P.get_metadata(data)
+    st.caption(f"{md['pages']} page(s) · created {md.get('creationDate') or '-'} · "
+               f"modified {md.get('modDate') or '-'}" + (" · 🔒 encrypted" if md["encrypted"] else ""))
+    c1, c2 = st.columns(2)
+    vals = {
+        "title": c1.text_input("Title", md.get("title", ""), key=f"mt_{sig}"),
+        "author": c2.text_input("Author", md.get("author", ""), key=f"ma_{sig}"),
+        "subject": c1.text_input("Subject", md.get("subject", ""), key=f"ms_{sig}"),
+        "keywords": c2.text_input("Keywords", md.get("keywords", ""), key=f"mk_{sig}",
+                                  help="Separate keywords with commas."),
+        "creator": c1.text_input("Creator (app)", md.get("creator", ""), key=f"mc_{sig}"),
+        "producer": c2.text_input("Producer", md.get("producer", ""), key=f"mp_{sig}"),
+    }
+    clear = st.checkbox("Remove ALL metadata instead (including XMP data)", key=f"mx_{sig}")
+    if st.button("Save changes", type="primary"):
+        try:
+            out = P.set_metadata(data, vals, clear_all=clear)
+            name = f"{f.name.rsplit('.', 1)[0]}_metadata.pdf"
+            st.session_state["meta_out"] = {"sig": sig, "name": name, "data": out}
+            session_store.add("Edit metadata", [(name, out)])
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Couldn't update the metadata: {e}")
+    out = st.session_state.get("meta_out")
+    if out and out["sig"] == sig:
+        st.success("Metadata updated.")
+        st.download_button("⬇️ Download PDF", out["data"], out["name"], "application/pdf", type="primary")
+
+
+# --------------------------------------------------------------------------- #
+# Redaction
+# --------------------------------------------------------------------------- #
+AI_REDACT_PROMPT = (
+    "You help redact sensitive information from a document. From the PAGE TEXT below, list every "
+    "piece of text that matches this instruction: \"{instruction}\".\n"
+    "Copy each string EXACTLY as it appears in the page text (same spelling, spacing, punctuation). "
+    "Do not paraphrase, merge or invent. Return JSON only: {{\"items\": [\"string\", ...]}}. "
+    "If nothing matches return {{\"items\": []}}.\n\nPAGE TEXT:\n{text}"
+)
+
+
+def _ai_items(cfg: dict, data: bytes, instruction: str, bar) -> dict[int, list[str]]:
+    doc = fitz.open(stream=data, filetype="pdf")
+    out: dict[int, list[str]] = {}
+    for pno, page in enumerate(doc, 1):
+        text = page.get_text().strip()[:20000]
+        bar.progress((pno - 1) / len(doc), text=f"Asking Gemini about page {pno}/{len(doc)}…")
+        if not text:
+            continue
+        raw = ai_tools.generate(cfg["client"], cfg["gen"],
+                                AI_REDACT_PROMPT.format(instruction=instruction, text=text),
+                                json_out=True, temperature=0.0)
+        parsed = ai_tools.parse_json(raw)
+        items = parsed.get("items", []) if isinstance(parsed, dict) else parsed
+        out[pno] = [s for s in (str(i) for i in items) if s and s in text]  # must be real substrings
+    return out
+
+
+def redact_tool() -> None:
+    st.header("🕶️  Redact PDF")
+    st.write("Permanently black out sensitive text. Redaction **removes** the text from the file - it "
+             "isn't just covered by a black box.")
+    f = st.file_uploader("PDF file", type=["pdf"], key="red_up")
+    if not f:
+        return
+    data, sig = f.getvalue(), f"{f.name}:{f.size}"
+
+    missing = P.text_layer_missing(data)
+    if missing:
+        st.warning(f"Page(s) {', '.join(map(str, missing[:10]))}{'…' if len(missing) > 10 else ''} have "
+                   "no text layer (scanned). Run **PDF OCR** first, then redact the searchable result.")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        terms_txt = st.text_area("Words or phrases to hide (one per line)", height=120,
+                                 placeholder="John Smith\nAcme Corp")
+        regex = st.checkbox("Treat lines as regular expressions")
+        case = st.checkbox("Case sensitive")
+    with c2:
+        presets = st.multiselect("Detect common patterns", list(P.PRESETS),
+                                 help="Matched locally - nothing leaves your computer.")
+        use_ai = st.checkbox("✨ Describe what to hide (Gemini)")
+        instruction = ""
+        if use_ai:
+            instruction = st.text_input("What should be hidden?",
+                                        value="all phone numbers and email addresses")
+            st.caption("⚠️ The text of each page is sent to Google's Gemini API. Don't use it for "
+                       "documents that must not leave your machine.")
+        scrub = st.checkbox("Also remove metadata", value=True)
+
+    cfg = ai_tools.gemini_settings() if use_ai else None
+    if use_ai and cfg is None:
+        st.info("👈 Add your Gemini API key in the sidebar to use AI detection.")
+
+    state = st.session_state.get("redact")
+    if state and state["sig"] != sig:
+        state = None
+
+    if st.button("🔎 Find matches", type="primary"):
+        terms = [t for t in terms_txt.splitlines() if t.strip()]
+        if not (terms or presets or (use_ai and cfg)):
+            st.error("Enter at least one term, pick a pattern, or describe what to hide.")
+        else:
+            try:
+                ai = None
+                if use_ai and cfg:
+                    bar = st.progress(0.0)
+                    ai = _ai_items(cfg, data, instruction, bar)
+                    bar.empty()
+                matches = P.find_matches(data, terms, regex, case, presets, ai)
+                state = {"sig": sig, "matches": matches, "ver": 0, "default": True}
+                st.session_state["redact"] = state
+                st.session_state.pop("redact_out", None)
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Search failed: {e}")
+
+    if not state:
+        return
+    matches = state["matches"]
+    if not matches:
+        st.warning("No matches found.")
+        return
+
+    st.subheader(f"{len(matches)} match(es) found")
+    b1, b2, _ = st.columns([1, 1, 4])
+    if b1.button("Select all"):
+        state["default"], state["ver"] = True, state["ver"] + 1
+    if b2.button("Select none"):
+        state["default"], state["ver"] = False, state["ver"] + 1
+    df = pd.DataFrame({"Redact": state["default"], "Page": [m["page"] for m in matches],
+                       "Text": [m["text"] for m in matches], "Source": [m["source"] for m in matches]})
+    edited = st.data_editor(df, hide_index=True, use_container_width=True,
+                            disabled=["Page", "Text", "Source"], key=f"red_editor_{sig}_{state['ver']}")
+    chosen = [m for m, keep in zip(matches, edited["Redact"]) if keep]
+
+    pages_with = sorted({m["page"] for m in matches})
+    pv = st.selectbox("Preview page", pages_with)
+    st.image(P.preview_boxes(data, pv, [m["rect"] for m in chosen if m["page"] == pv]), width=480,
+             caption="Red boxes = will be blacked out")
+
+    if st.button(f"⚫ Redact {len(chosen)} item(s)", type="primary", disabled=not chosen):
+        try:
+            out = P.apply_redactions(data, chosen, scrub=scrub)
+            left = P.remaining(out, [m["text"] for m in chosen])
+            name = f"{f.name.rsplit('.', 1)[0]}_redacted.pdf"
+            st.session_state["redact_out"] = {"sig": sig, "name": name, "data": out, "left": left,
+                                              "n": len(chosen)}
+            session_store.add("Redact PDF", [(name, out)])
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Redaction failed: {e}")
+    res = st.session_state.get("redact_out")
+    if res and res["sig"] == sig:
+        if res["left"] == 0:
+            st.success(f"Redacted {res['n']} item(s). Check: none of the redacted text can be found in "
+                       "the file any more.")
+        else:
+            st.warning(f"Redacted {res['n']} item(s), but {res['left']} string(s) still appear in the "
+                       "text layer (e.g. split across lines). Review the file before sharing.")
+        st.download_button("⬇️ Download redacted PDF", res["data"], res["name"], "application/pdf",
+                           type="primary")
+
+
+# --------------------------------------------------------------------------- #
+# PDF editor
+# --------------------------------------------------------------------------- #
+MAX_VERSIONS = 15
+
+
+@st.cache_data(show_spinner=False, max_entries=6)
+def _thumbs(data: bytes) -> list[bytes]:
+    return P.thumbnails(data)
+
+
+def _push(state: dict, data: bytes) -> None:
+    state["versions"].append(data)
+    if len(state["versions"]) > MAX_VERSIONS:
+        state["versions"].pop(1)  # keep the original at index 0
+    state["n"] += 1
+    st.rerun()
+
+
+def _scope(n: int, key: str) -> list[int]:
+    mode = st.radio("Apply to", ["One page", "All pages", "Page range"], horizontal=True, key=f"{key}_scope")
+    if mode == "One page":
+        return [int(st.number_input("Page", 1, n, 1, key=f"{key}_pg"))]
+    if mode == "All pages":
+        return list(range(1, n + 1))
+    try:
+        pages = P.parse_pages(st.text_input("Pages", "1-3", key=f"{key}_rng"), n)
+    except ValueError:
+        st.error("Use a format like 1-3, 7")
+        return []
+    if not pages:
+        st.error("That range is outside the document.")
+    return pages
+
+
+def _preview(cur: bytes, fn: Callable[[bytes, list[int]], bytes], pages: list[int]) -> None:
+    if not pages:
+        return
+    try:
+        st.image(P.render_page(fn(cur, [pages[0]]), pages[0], 70), width=420,
+                 caption=f"Preview - page {pages[0]}")
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Preview failed: {e}")
+
+
+def _tab_pages(state: dict, cur: bytes, n: int) -> None:
+    thumbs = _thumbs(cur)
+    st.caption("Tick pages, then choose an action." + (" (Showing the first 120 pages.)" if n > 120 else ""))
+    per_row = 6
+    for start in range(0, len(thumbs), per_row):
+        cols = st.columns(per_row)
+        for col, i in zip(cols, range(start, min(start + per_row, len(thumbs)))):
+            col.image(thumbs[i], use_container_width=True)
+            col.checkbox(f"Page {i + 1}", key=f"sel_{state['n']}_{i + 1}")
+    selected = [i for i in range(1, n + 1) if st.session_state.get(f"sel_{state['n']}_{i}")]
+    st.write(f"**{len(selected)}** selected")
+    a, b, c, d = st.columns(4)
+    try:
+        if a.button("🗑️ Delete", disabled=not selected, use_container_width=True):
+            _push(state, P.delete_pages(cur, selected))
+        if b.button("⟲ Rotate left", disabled=not selected, use_container_width=True):
+            _push(state, P.rotate_pages(cur, selected, -90))
+        if c.button("⟳ Rotate right", disabled=not selected, use_container_width=True):
+            _push(state, P.rotate_pages(cur, selected, 90))
+        if d.button("✂️ Keep only these", disabled=not selected, use_container_width=True):
+            _push(state, P.keep_pages(cur, selected))
+    except ValueError as e:
+        st.error(str(e))
+
+    with st.expander("↕️ Reorder pages (drag & drop)"):
+        try:
+            from streamlit_sortables import sort_items
+            labels = [f"Page {i}" for i in range(1, n + 1)]
+            order = sort_items(labels, direction="vertical", key=f"reorder_{state['n']}")
+            new = [int(o.split()[1]) for o in order]
+            if st.button("Apply new order", disabled=new == list(range(1, n + 1))):
+                _push(state, P.reorder_pages(cur, new))
+        except ImportError:
+            st.info("Install `streamlit-sortables` for drag-and-drop reordering.")
+
+    with st.expander("➕ Insert blank page / append PDFs"):
+        x, y = st.columns(2)
+        after = int(x.number_input("Insert a blank page after page", 0, n, n, key=f"blank_{state['n']}"))
+        if x.button("Insert blank page"):
+            _push(state, P.insert_blank(cur, after))
+        extra = y.file_uploader("PDFs to append at the end", type=["pdf"], accept_multiple_files=True,
+                                key=f"append_{state['n']}")
+        if y.button("Append", disabled=not extra):
+            _push(state, P.append_pdfs(cur, [e.getvalue() for e in extra]))
+
+
+def _tab_add(state: dict, cur: bytes, n: int) -> None:
+    kind = st.radio("Add", ["Text", "Image / logo / signature"], horizontal=True, key="add_kind")
+    pages = _scope(n, "add")
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        x = st.slider("Left position (%)", 0, 100, 10, key="add_x")
+        y = st.slider("Top position (%)", 0, 100, 10, key="add_y")
+        if kind == "Text":
+            text = st.text_area("Text", "Your text here", key="add_text")
+            f1, f2 = st.columns(2)
+            font = f1.selectbox("Font", list(P.FONTS), key="add_font")
+            size = f2.slider("Size", 6, 96, 16, key="add_size")
+            g1, g2 = st.columns(2)
+            color = g1.color_picker("Colour", "#000000", key="add_color")
+            width = g2.slider("Box width (%)", 5, 100, 60, key="add_w")
+            st.caption("Built-in fonts support Latin text only.")
+            fn = lambda d, pg: P.add_text(d, pg, text, x, y, width, size, color, font)  # noqa: E731
+            ready = bool(text.strip())
+        else:
+            img = st.file_uploader("Image (PNG with transparent background works best)",
+                                   type=["png", "jpg", "jpeg"], key="add_img")
+            width = st.slider("Width (% of page)", 5, 100, 25, key="add_iw")
+            fn = lambda d, pg: P.add_image(d, pg, img.getvalue(), x, y, width)  # noqa: E731
+            ready = img is not None
+    with c2:
+        if ready:
+            _preview(cur, fn, pages)
+    if st.button("Apply", type="primary", disabled=not (ready and pages), key="add_apply"):
+        _push(state, fn(cur, pages))
+
+
+def _tab_replace(state: dict, cur: bytes, n: int) -> None:
+    st.caption("Finds the text, covers it with a white box and writes the new text in a similar "
+               "style. Best for fixing typos, names, dates and numbers.")
+    c1, c2 = st.columns(2)
+    find = c1.text_input("Find", key="rep_find")
+    repl = c2.text_input("Replace with", key="rep_repl")
+    case = st.checkbox("Case sensitive", key="rep_case")
+    pages = _scope(n, "rep")
+    found = P.count_matches(cur, find, pages, case) if find and pages else 0
+    if find:
+        st.write(f"**{found}** match(es) in the selected pages.")
+    if st.button("Replace", type="primary", disabled=not (found and pages), key="rep_apply"):
+        out, cnt = P.replace_text(cur, find, repl, pages, case)
+        st.session_state["edit_msg"] = f"Replaced {cnt} occurrence(s)."
+        _push(state, out)
+    st.caption("Limits: uses standard fonts (Latin text), and long replacements are shrunk to fit. "
+               "For scanned pages, run OCR first.")
+
+
+def _tab_highlight(state: dict, cur: bytes, n: int) -> None:
+    c1, c2, c3 = st.columns(3)
+    term = c1.text_input("Text to mark", key="hl_term")
+    kind = c2.selectbox("Style", ["Highlight", "Underline", "Strikeout"], key="hl_kind")
+    color = c3.color_picker("Colour", "#ffe14d", key="hl_color")
+    case = st.checkbox("Case sensitive", key="hl_case")
+    pages = _scope(n, "hl")
+    found = P.count_matches(cur, term, pages, case) if term and pages else 0
+    if term:
+        st.write(f"**{found}** match(es) in the selected pages.")
+    if st.button("Apply", type="primary", disabled=not (found and pages), key="hl_apply"):
+        out, cnt = P.highlight(cur, term, pages, kind, color, case)
+        st.session_state["edit_msg"] = f"Marked {cnt} occurrence(s)."
+        _push(state, out)
+
+
+def _tab_stamp(state: dict, cur: bytes, n: int) -> None:
+    kind = st.radio("Add", ["Watermark", "Page numbers"], horizontal=True, key="st_kind")
+    pages = _scope(n, "st")
+    c1, c2 = st.columns(2)
+    with c1:
+        if kind == "Watermark":
+            text = st.text_input("Text", "CONFIDENTIAL", key="wm_text")
+            size = st.slider("Size", 20, 160, 64, key="wm_size")
+            color = st.color_picker("Colour", "#999999", key="wm_color")
+            opacity = st.slider("Opacity", 0.05, 1.0, 0.25, key="wm_op")
+            angle = st.slider("Angle", -90, 90, 45, key="wm_angle")
+            fn = lambda d, pg: P.add_watermark(d, pg, text, size, color, opacity, angle)  # noqa: E731
+            ready = bool(text.strip())
+        else:
+            fmt = st.text_input("Format", "Page {n} of {total}", key="pn_fmt",
+                                help="{n} = page number, {total} = page count")
+            pos = st.selectbox("Position", ["bottom-center", "bottom-right", "bottom-left",
+                                            "top-center", "top-right", "top-left"], key="pn_pos")
+            size = st.slider("Size", 6, 24, 10, key="pn_size")
+            start = int(st.number_input("First number", 1, 9999, 1, key="pn_start"))
+            fn = lambda d, pg: P.add_page_numbers(d, pg, fmt, pos, size, start)  # noqa: E731
+            ready = bool(fmt.strip())
+    with c2:
+        if ready:
+            _preview(cur, fn, pages)
+    if st.button("Apply", type="primary", disabled=not (ready and pages), key="st_apply"):
+        _push(state, fn(cur, pages))
+
+
+def edit_tool() -> None:
+    st.header("✏️  Edit PDF")
+    st.write("Reorder, delete and rotate pages, add text, images and watermarks, fix existing text, "
+             "highlight passages - with undo.")
+    f = st.file_uploader("PDF file", type=["pdf"], key="edit_up")
+    if not f:
+        return
+    key = f"{f.name}:{f.size}"
+    state = st.session_state.get("edit")
+    if not state or state["key"] != key:
+        state = {"key": key, "name": f.name, "versions": [f.getvalue()], "n": 0}
+        st.session_state["edit"] = state
+    cur = state["versions"][-1]
+    try:
+        n = P.page_count(cur)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Couldn't open this PDF: {e}")
+        return
+
+    if msg := st.session_state.pop("edit_msg", None):
+        st.success(msg)
+
+    t1, t2, t3, t4, t5 = st.tabs(["📄 Pages", "➕ Add text / image", "🔁 Replace text",
+                                  "🖍️ Highlight", "💧 Watermark & numbers"])
+    with t1:
+        _tab_pages(state, cur, n)
+    with t2:
+        _tab_add(state, cur, n)
+    with t3:
+        _tab_replace(state, cur, n)
+    with t4:
+        _tab_highlight(state, cur, n)
+    with t5:
+        _tab_stamp(state, cur, n)
+
+    st.divider()
+    a, b, c, d = st.columns([1, 1, 2, 2])
+    changed = len(state["versions"]) > 1
+    if a.button("↩️ Undo", disabled=not changed, use_container_width=True):
+        state["versions"].pop()
+        state["n"] += 1
+        st.rerun()
+    if b.button("⟲ Reset", disabled=not changed, use_container_width=True,
+                help="Go back to the original file"):
+        state["versions"] = state["versions"][:1]
+        state["n"] += 1
+        st.rerun()
+    c.caption(f"{n} page(s) · {len(state['versions']) - 1} change(s) · {session_store.human(len(cur))}")
+    name = f"{f.name.rsplit('.', 1)[0]}_edited.pdf"
+    d.download_button("⬇️ Download edited PDF", cur, name, "application/pdf", type="primary",
+                      on_click=session_store.add, args=("Edit PDF", [(name, cur)]),
+                      use_container_width=True)

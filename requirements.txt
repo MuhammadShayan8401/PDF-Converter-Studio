@@ -1,0 +1,13 @@
+streamlit>=1.36
+pymupdf
+pdf2docx
+python-pptx
+pdfplumber
+openpyxl
+pandas
+pillow
+streamlit-sortables
+google-genai
+python-docx
+numpy
+pytesseract
