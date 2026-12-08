@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import io
 from collections.abc import Callable
+from pathlib import Path
 
 import fitz  # PyMuPDF
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image, ImageDraw, ImageFont
 
 import ai_tools
@@ -302,6 +304,62 @@ def _preview(cur: bytes, fn: Callable[[bytes, list[int]], bytes], pages: list[in
         st.error(f"Preview failed: {e}")
 
 
+_page_editor = components.declare_component(
+    "pdf_page_editor", path=str(Path(__file__).parent / "editor_component"))
+
+
+@st.cache_data(show_spinner=False, max_entries=6)
+def _page_model(data: bytes, index: int) -> dict:
+    return P.page_model(data, index)
+
+
+def _go_page(delta: int, n: int) -> None:
+    st.session_state["ve_page"] = min(max(st.session_state.get("ve_page", 1) + delta, 1), n)
+
+
+def _tab_visual(state: dict, cur: bytes, n: int) -> None:
+    st.caption("Work directly on the page: click a line to retype it, add text, highlight, cover or place "
+               "an image, then press Apply. Edits go to the page you are viewing, so Apply before changing page.")
+    st.session_state["ve_page"] = min(max(st.session_state.get("ve_page", 1), 1), n)
+    c1, c2, c3, _ = st.columns([1, 1, 2, 4], vertical_alignment="bottom")
+    c1.button("Previous", icon=":material/chevron_left:", on_click=_go_page, args=(-1, n),
+              disabled=st.session_state["ve_page"] <= 1, key="ve_prev", width="stretch")
+    c2.button("Next", icon=":material/chevron_right:", on_click=_go_page, args=(1, n),
+              disabled=st.session_state["ve_page"] >= n, key="ve_next", width="stretch")
+    page_no = int(c3.number_input(f"Page (of {n})", 1, n, key="ve_page"))
+
+    try:
+        model = _page_model(cur, page_no - 1)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Couldn't render this page: {e}")
+        return
+    if model["rotation"]:
+        st.warning(f"This page is rotated {model['rotation']} degrees, so it can't be edited visually. "
+                   "Rotate it back first.")
+        if st.button("Rotate page back to upright", icon=":material/rotate_right:", key="ve_unrotate"):
+            _push(state, P.rotate_pages(cur, [page_no], -model["rotation"]))
+        return
+    if not model["lines"]:
+        st.info("No selectable text on this page (it may be a scan). You can still add text, highlights, "
+                "covers and images - or run PDF OCR first.")
+
+    token = f"{state['key']}|{state['n']}|{len(state['versions'])}|{page_no}"
+    result = _page_editor(model=model, page=page_no, token=token, default=None,
+                          key=f"ve_{state['n']}_{len(state['versions'])}_{page_no}")
+    if result and result.get("edits") and result["nonce"] not in state.setdefault("ve_done", set()):
+        state["ve_done"].add(result["nonce"])
+        try:
+            out, warns = P.apply_edits(cur, page_no - 1, result["edits"])
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Couldn't apply the changes: {e}")
+            return
+        extra = f" {' '.join(warns)}" if warns else ""
+        st.session_state["edit_msg"] = f"Applied {len(result['edits'])} change(s) to page {page_no}.{extra}"
+        _push(state, out)
+    st.caption("Retyped text uses a similar standard font, so it may not match the original typeface exactly. "
+               "Cover boxes permanently remove the text underneath.")
+
+
 def _tab_pages(state: dict, cur: bytes, n: int) -> None:
     thumbs = _thumbs(cur)
     st.caption("Tick pages, then choose an action." + (" (Showing the first 120 pages.)" if n > 120 else ""))
@@ -445,8 +503,8 @@ def _tab_stamp(state: dict, cur: bytes, n: int) -> None:
 
 def edit_tool() -> None:
     st.header(":material/edit_document: Edit PDF")
-    st.write("Reorder, delete and rotate pages, add text, images and watermarks, fix existing text, "
-             "highlight passages - with undo. Works on any PDF, including one you just converted.")
+    st.write("Edit the PDF right on the page: retype existing text, add text, highlight, cover and place images. "
+             "Plus page tools, watermarks and page numbers - all with undo. Works on any PDF, including one you just converted.")
     f = st.file_uploader("PDF file", type=["pdf"], key="edit_up")
     handoff = st.session_state.get("edit_handoff")
     if f:
@@ -467,6 +525,7 @@ def edit_tool() -> None:
     if not state or state["key"] != key:
         state = {"key": key, "name": src_name, "versions": [raw], "n": 0}
         st.session_state["edit"] = state
+        st.session_state["ve_page"] = 1
     cur = state["versions"][-1]
     try:
         n = P.page_count(cur)
@@ -477,9 +536,12 @@ def edit_tool() -> None:
     if msg := st.session_state.pop("edit_msg", None):
         st.success(msg)
 
-    t1, t2, t3, t4, t5 = st.tabs([":material/grid_view: Pages", ":material/add_photo_alternate: Add text / image",
-                                  ":material/find_replace: Replace text", ":material/border_color: Highlight",
-                                  ":material/branding_watermark: Watermark & numbers"])
+    tv, t1, t2, t3, t4, t5 = st.tabs([":material/edit_document: Visual editor", ":material/grid_view: Pages",
+                                      ":material/add_photo_alternate: Add text / image",
+                                      ":material/find_replace: Find & replace", ":material/border_color: Highlight",
+                                      ":material/branding_watermark: Watermark & numbers"])
+    with tv:
+        _tab_visual(state, cur, n)
     with t1:
         _tab_pages(state, cur, n)
     with t2:

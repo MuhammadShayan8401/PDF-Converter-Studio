@@ -11,3 +11,6 @@ google-genai
 python-docx
 numpy
 pytesseract
+fastapi
+uvicorn
+python-multipart

@@ -380,3 +380,111 @@ def highlight(data: bytes, term: str, pages: list[int], kind: str, color: str,
             ann.update()
             count += 1
     return _save(doc), count
+
+
+# --------------------------------------------------------------------------- #
+# Visual editor support: page model for the browser + applying the edits made there
+# --------------------------------------------------------------------------- #
+_BASE14 = {  # family -> (regular, bold, italic, bold-italic)
+    "he": ("helv", "hebo", "heit", "hebi"),
+    "ti": ("tiro", "tibo", "tiit", "tibi"),
+    "co": ("cour", "cobo", "coit", "cobi"),
+}
+
+
+def _base14(flags: int, name: str = "") -> str:
+    n = name.lower()
+    bold = bool(flags & 16) or "bold" in n
+    ital = bool(flags & 2) or "italic" in n or "oblique" in n
+    if flags & 8 or "courier" in n or "mono" in n:
+        fam = "co"
+    elif flags & 4 or "times" in n or ("serif" in n and "sans" not in n):
+        fam = "ti"
+    else:
+        fam = "he"
+    return _BASE14[fam][(1 if bold else 0) + (2 if ital else 0)]
+
+
+def page_model(data: bytes, index: int, zoom: float = 2.0) -> dict:
+    """Everything the in-browser editor needs for one page: a picture plus its text lines."""
+    import base64
+
+    doc = _open(data)
+    page = doc[index]
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    img = "data:image/jpeg;base64," + base64.b64encode(pix.tobytes("jpg", jpg_quality=88)).decode()
+    lines = []
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        for ln in block["lines"]:
+            spans = [s for s in ln["spans"] if s["text"].strip()]
+            if not spans:
+                continue
+            main = max(spans, key=lambda s: len(s["text"]))
+            lines.append({
+                "id": len(lines),
+                "rect": [round(v, 2) for v in ln["bbox"]],
+                "origin": [round(ln["spans"][0]["origin"][0], 2), round(main["origin"][1], 2)],
+                "text": "".join(s["text"] for s in ln["spans"]).rstrip(),
+                "size": round(main["size"], 2),
+                "color": "#%06x" % main["color"],
+                "font": main["font"],
+                "flags": main["flags"],
+            })
+    return {"img": img, "pw": page.rect.width, "ph": page.rect.height, "zoom": zoom,
+            "lines": lines, "rotation": page.rotation}
+
+
+def _latin(text: str) -> tuple[str, bool]:
+    ok = "".join(c if (c == "\n" or 32 <= ord(c) <= 255) else "?" for c in text)
+    return ok, ok != text
+
+
+def apply_edits(data: bytes, index: int, edits: list[dict]) -> tuple[bytes, list[str]]:
+    """Apply edits drawn in the visual editor to page `index`. Coordinates are PDF points, top-left origin."""
+    import base64
+
+    doc = _open(data)
+    page = doc[index]
+    warnings: list[str] = []
+    rect = lambda r: fitz.Rect(*[float(v) for v in r])  # noqa: E731
+
+    removed = False
+    for e in edits:
+        if e["type"] == "replace":
+            r = rect(e["rect"])
+            inset = r.height * 0.15  # don't clip neighbouring lines
+            r = fitz.Rect(r.x0 - 0.5, r.y0 + inset, r.x1 + 0.5, r.y1 - inset)
+            page.add_redact_annot(r, fill=hex_to_rgb(e.get("bg", "#ffffff")))
+            removed = True
+        elif e["type"] == "cover":
+            page.add_redact_annot(rect(e["rect"]), fill=hex_to_rgb(e["color"]))
+            removed = True
+    if removed:  # also deletes the covered text, so it can't be copied out of the file
+        try:
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+        except (TypeError, AttributeError):
+            page.apply_redactions()
+
+    for e in edits:
+        kind = e["type"]
+        if kind in ("replace", "text"):
+            text, lossy = _latin(e["text"])
+            if lossy:
+                warnings.append("Some characters aren't supported by the built-in fonts and became '?'.")
+            size = float(e["size"])
+            fn = _base14(int(e.get("flags", 0)), e.get("font", "")) if kind == "replace" else "helv"
+            if kind == "replace":
+                x, y = float(e["origin"][0]), float(e["origin"][1])
+            else:
+                x, y = float(e["x"]), float(e["y"]) + size * 0.95
+            for i, line in enumerate(text.split("\n")):
+                page.insert_text((x, y + i * size * 1.2), line, fontname=fn, fontsize=size,
+                                 color=hex_to_rgb(e["color"]))
+        elif kind == "highlight":
+            page.draw_rect(rect(e["rect"]), color=None, fill=hex_to_rgb(e["color"]), fill_opacity=0.4)
+        elif kind == "image":
+            raw = base64.b64decode(e["data"].split(",", 1)[-1])
+            page.insert_image(rect(e["rect"]), stream=raw)
+    return _save(doc), sorted(set(warnings))
