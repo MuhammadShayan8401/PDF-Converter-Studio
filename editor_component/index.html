@@ -35,6 +35,9 @@
               display: flex; align-items: center; justify-content: center; }
   .del { top: -10px; right: -10px; cursor: pointer; }
   .rs { bottom: -9px; right: -9px; cursor: nwse-resize; border-radius: 4px; }
+  #page[data-tool=painter] .hit, #page[data-tool=painter] .it.replace, #page[data-tool=painter] .it.text { cursor: copy; }
+  #page[data-tool=painter] .hit:hover { outline-color: #f59e0b; background: rgba(245,158,11,.12); }
+  #bar button.sty { padding: 6px 11px; min-width: 34px; justify-content: center; }
   .rubber { position: absolute; border: 1.5px dashed var(--accent); pointer-events: none; }
   textarea.ed { position: absolute; z-index: 10; margin: 0; padding: 0 2px; border: 2px solid var(--accent); background: #fff; color: #000;
                 resize: none; overflow: hidden; white-space: pre; outline: none; }
@@ -44,11 +47,14 @@
 <div id="bar">
   <button class="t on" data-tool="edit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg>Edit text</button>
   <button class="t" data-tool="text"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg>Add text</button>
+  <button class="t" data-tool="painter" id="painterBtn" title="Format painter: click a line to copy its style, then click other lines to apply it"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="13" height="6" rx="1.5"/><path d="M17 6h2a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-7v3"/><rect x="10" y="14" width="4" height="7" rx="1"/></svg>Format</button>
   <button class="t" data-tool="highlight"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21h9M8 16l8-8 3 3-8 8H8z"/></svg>Highlight</button>
   <button class="t" data-tool="cover"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="6" width="16" height="12" rx="1.5"/></svg>Cover</button>
   <button class="t" data-tool="image" id="imgBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M4 18l5-5 4 4 3-3 4 4"/></svg>Image</button>
   <span class="sep"></span>
   <input type="color" id="color" title="Colour" />
+  <button id="bold" class="sty" title="Bold" hidden><b>B</b></button>
+  <button id="ital" class="sty" title="Italic" hidden><i>I</i></button>
   <input type="number" id="size" min="4" max="200" step="1" title="Font size" />
   <select id="zoom" title="Zoom"><option value="1">Fit width</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option></select>
   <span class="grow"></span>
@@ -66,12 +72,13 @@ const page = $('#page'), layer = $('#layer'), bg = $('#bg');
 const HINTS = {
   edit: 'Click any line of text to edit it. Press Enter to confirm, Esc to cancel.',
   text: 'Click on the page and type. Drag the text to move it. Double-click it to edit.',
+  painter: 'Click a line to copy its font, size, colour and bold/italic. Then click other lines to apply it. Click Format again (or press Esc) to pick a new style.',
   highlight: 'Drag over the area you want to highlight.',
   cover: 'Drag a box. Everything under it is permanently removed from the PDF.',
   image: 'Choose an image to place. Drag to move, use the corner handle to resize.',
 };
 let A = null, token = null, items = [], tool = 'edit', sel = null, disp = 1, zoomF = 1, nextId = 1, editing = null, bgCtx = null;
-let textSize = 14;
+let textSize = 14, textFlags = 0, clip = null;
 const colors = { text: '#000000', highlight: '#ffe600', cover: '#ffffff' };
 
 // ---- Streamlit protocol (no build step needed)
@@ -133,10 +140,28 @@ const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${
 const place = (el, r) => { el.style.left = px(r[0]); el.style.top = px(r[1]); el.style.width = px(r[2] - r[0]); el.style.height = px(r[3] - r[1]); };
 const family = (flags, name = '') => /mono|courier/i.test(name) || flags & 8 ? '"Courier New", monospace' : /times|serif/i.test(name) && !/sans/i.test(name) || flags & 4 ? '"Times New Roman", serif' : 'Arial, Helvetica, sans-serif';
 
+// Style helpers. Flags follow PDF/PyMuPDF: 2 italic, 4 serif, 8 mono, 16 bold. Font-name hints are folded into the flags
+// once, so the toolbar's Bold/Italic toggles and the backend always agree.
+const normFlags = (flags = 0, name = '') => {
+  let f = flags | 0;
+  if (/bold|black|heavy/i.test(name)) f |= 16;
+  if (/italic|oblique/i.test(name)) f |= 2;
+  if (/mono|courier/i.test(name)) f |= 8;
+  else if (/times|serif/i.test(name) && !/sans/i.test(name)) f |= 4;
+  return f;
+};
+// Soft hyphens, non-breaking hyphens and similar look-alikes are invisible or odd in browsers; show (and save) a plain "-".
+const tidy = (t) => t.replace(/[\u00ad\u2010\u2011\u2012\u2043\ufe63\uff0d]/g, '-').replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(/[\u00a0\u2007\u2009\u202f]/g, ' ');
+const styleOf = (o) => ({ size: o.size, color: o.color, flags: normFlags(o.flags, o.font || ''), font: '' });
+const styleName = (st) => (st.flags & 8 ? 'Courier' : st.flags & 4 ? 'Times' : 'Helvetica') + ' \u00b7 ' + Math.round(st.size * 10) / 10 + ' pt' + (st.flags & 16 ? ' \u00b7 bold' : '') + (st.flags & 2 ? ' \u00b7 italic' : '');
+const hintText = () => (tool === 'painter' && clip ? `Style copied (${styleName(clip)}). Click text to apply it. Click Format again or press Esc to pick a different style.` : HINTS[tool]);
+const wfont = (flags) => ({ fontWeight: flags & 16 ? 700 : 400, fontStyle: flags & 2 ? 'italic' : 'normal' });
+
 function draw() {
   if (!A) return;
+  page.dataset.tool = tool;
   layer.replaceChildren();
-  if (tool === 'edit') {
+  if (tool === 'edit' || tool === 'painter') {
     for (const L of A.lines) {
       if (items.some((i) => i.type === 'replace' && i.lineId === L.id)) continue;
       const d = document.createElement('div');
@@ -148,7 +173,8 @@ function draw() {
   const n = items.length;
   $('#apply').textContent = n ? `Apply ${n} change${n > 1 ? 's' : ''}` : 'Apply';
   $('#undo').disabled = !n; $('#discard').disabled = !n;   // Apply stays clickable: pressing it commits a box you are still typing in
-  $('#hint').textContent = HINTS[tool];
+  $('#hint').textContent = hintText();
+  $('#painterBtn').classList.toggle('on', tool === 'painter');
   fitFrame();
 }
 
@@ -161,13 +187,13 @@ function renderItem(it) {
     el.style.background = it.bg;
     const s = document.createElement('span');
     s.className = 'lbl'; s.textContent = it.text;
-    Object.assign(s.style, { fontSize: px(it.size), lineHeight: px(it.rect[3] - it.rect[1]), color: it.color, fontFamily: family(it.flags, it.font), fontWeight: it.flags & 16 ? 700 : 400, fontStyle: it.flags & 2 ? 'italic' : 'normal' });
+    Object.assign(s.style, { fontSize: px(it.size), lineHeight: px(it.rect[3] - it.rect[1]), color: it.color, fontFamily: family(it.flags, it.font), ...wfont(it.flags) });
     el.append(s);
   } else if (it.type === 'text') {
     el.style.left = px(it.x); el.style.top = px(it.y);
     const s = document.createElement('span');
     s.className = 'lbl'; s.textContent = it.text || ' ';
-    Object.assign(s.style, { fontSize: px(it.size), lineHeight: '1.2', color: it.color, fontFamily: 'Arial, Helvetica, sans-serif', padding: '0 1px' });
+    Object.assign(s.style, { fontSize: px(it.size), lineHeight: '1.2', color: it.color, fontFamily: family(it.flags || 0), ...wfont(it.flags || 0), padding: '0 1px' });
     el.append(s);
   } else {
     place(el, it.rect);
@@ -217,6 +243,7 @@ page.addEventListener('pointerdown', (e) => {
   let t = e.target;
   if (editing) { if (t === editing) return; editing.blur(); closedByTap = true; t = document.elementFromPoint(e.clientX, e.clientY) || t; }
   down = { x: e.clientX, y: e.clientY };
+  if (tool === 'painter') { skipClick = false; return; }          // painter never drags or selects
   const el = t.closest && t.closest('.it');
   if (el) {
     const it = byId(+el.dataset.id);
@@ -236,6 +263,7 @@ window.addEventListener('pointerup', (e) => {
   const d = down; down = null;
   if (!d || !A || editing) return;
   if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;      // it was a drag, not a tap
+  if (tool === 'painter') return paint(e);
   if (skipClick) {                                                    // tap on a text item: double tap edits it
     const it = itemAtEvent(e), now = Date.now();
     if (it && it.type === 'text' && now - lastTap.t < 450 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 10) {
@@ -252,6 +280,22 @@ window.addEventListener('pointerup', (e) => {
   if (tool === 'edit') { const L = lineAt(pt); if (L) openEditor({ kind: 'replace', line: L }); }
   else if (tool === 'text' && !closedByTap) createText(pt);   // a tap that only closed a text box doesn't start another
 });
+
+// ---- format painter: first tap copies a style, following taps paste it onto other lines
+function paint(e) {
+  const it = itemAtEvent(e), L = it ? null : lineAt(toPt(e));
+  if (it && !['replace', 'text'].includes(it.type)) return;
+  const src = it || L;
+  if (!src) return;
+  if (!clip) { clip = styleOf(src); return draw(); }
+  if (it) Object.assign(it, clip, { styled: true });
+  else {
+    let cur = items.find((i) => i.type === 'replace' && i.lineId === L.id);
+    if (cur) Object.assign(cur, clip, { styled: true });
+    else { cur = { id: nextId++, type: 'replace', lineId: L.id, rect: L.rect, origin: L.origin, text: tidy(L.text), bg: sampleBg(L.rect), styled: true, ...clip }; items.push(cur); }
+  }
+  sel = null; draw();
+}
 
 function track(onMove, onUp) {
   const move = (e) => onMove(e), up = (e) => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); onUp?.(e); };
@@ -286,7 +330,7 @@ function startRubber(p0) {
   });
 }
 function createText(pt) {
-  const it = { id: nextId++, type: 'text', x: pt[0], y: pt[1], text: '', size: textSize, color: colors.text, isNew: true };
+  const it = { id: nextId++, type: 'text', x: pt[0], y: pt[1], text: '', size: textSize, color: colors.text, flags: textFlags, isNew: true };
   items.push(it); sel = it.id; draw();
   openEditor({ kind: 'text', item: it });
 }
@@ -298,19 +342,20 @@ function openEditor({ kind, line, item }) {
   let done = false;
   if (kind === 'replace') {
     const r = line.rect, ex = item || items.find((i) => i.type === 'replace' && i.lineId === line.id);
-    ta.value = ex ? ex.text : line.text;
+    const orig = tidy(line.text), st = ex || styleOf(line);
+    ta.value = ex ? ex.text : orig;
     Object.assign(ta.style, { left: px(r[0]), top: px(r[1]), width: Math.max((r[2] - r[0]) * disp + 12, 140) + 'px', height: px(r[3] - r[1]) });
-    Object.assign(ta.style, { fontSize: px(line.size), lineHeight: px(r[3] - r[1]), fontFamily: family(line.flags, line.font), color: line.color });
+    Object.assign(ta.style, { fontSize: px(st.size), lineHeight: px(r[3] - r[1]), fontFamily: family(st.flags, st.font), ...wfont(st.flags), color: st.color });
     var commit = () => {
       const v = ta.value.replace(/\n/g, ' ');
       const cur = items.find((i) => i.type === 'replace' && i.lineId === line.id);
-      if (v === line.text) { if (cur) items = items.filter((i) => i !== cur); }
+      if (v === orig && !(cur && cur.styled)) { if (cur) items = items.filter((i) => i !== cur); }
       else if (cur) cur.text = v;
-      else { const n = { id: nextId++, type: 'replace', lineId: line.id, rect: line.rect, origin: line.origin, text: v, size: line.size, color: line.color, font: line.font, flags: line.flags, bg: sampleBg(line.rect) }; items.push(n); sel = n.id; }
+      else { const n = { id: nextId++, type: 'replace', lineId: line.id, rect: line.rect, origin: line.origin, text: v, ...styleOf(line), bg: sampleBg(line.rect) }; items.push(n); sel = n.id; }
     };
   } else {
     ta.value = item.text;
-    Object.assign(ta.style, { left: px(item.x), top: px(item.y), minWidth: '140px', fontSize: px(item.size), lineHeight: '1.2', fontFamily: 'Arial, Helvetica, sans-serif', color: item.color });
+    Object.assign(ta.style, { left: px(item.x), top: px(item.y), minWidth: '140px', fontSize: px(item.size), lineHeight: '1.2', fontFamily: family(item.flags || 0), ...wfont(item.flags || 0), color: item.color });
     const grow = () => { ta.style.height = 'auto'; ta.style.height = ta.scrollHeight + 'px'; };
     ta.addEventListener('input', grow); setTimeout(grow, 0);
     var commit = () => { item.text = ta.value; if (!item.text.trim()) items = items.filter((i) => i !== item); item.isNew = false; };
@@ -333,30 +378,40 @@ function openEditor({ kind, line, item }) {
 // ---- toolbar
 function syncControls() {
   const it = sel != null ? byId(sel) : null;
-  const t = it && it.type !== 'image' ? (it.type === 'replace' ? 'text' : it.type) : tool;
   $('#color').value = it && it.color ? it.color : colors[tool] || '#000000';
   $('#color').hidden = !(it ? !!it.color : ['text', 'highlight', 'cover'].includes(tool));
-  const showSize = it ? ['text', 'replace'].includes(it.type) : tool === 'text';
-  $('#size').hidden = !showSize;
+  const textish = it ? ['text', 'replace'].includes(it.type) : tool === 'text';
+  $('#size').hidden = !textish;
   $('#size').value = it && it.size ? Math.round(it.size) : textSize;
-  void t;
+  const fl = it ? normFlags(it.flags, it.font || '') : textFlags;
+  $('#bold').hidden = $('#ital').hidden = !textish;
+  $('#bold').classList.toggle('on', !!(fl & 16)); $('#ital').classList.toggle('on', !!(fl & 2));
 }
+function toggleFlag(bit) {
+  const it = sel != null ? byId(sel) : null;
+  if (it && ['text', 'replace'].includes(it.type)) { it.flags = normFlags(it.flags, it.font || '') ^ bit; it.font = ''; it.styled = true; }
+  else if (tool === 'text') textFlags ^= bit;
+  syncControls(); draw();
+}
+$('#bold').addEventListener('click', () => toggleFlag(16));
+$('#ital').addEventListener('click', () => toggleFlag(2));
 document.querySelectorAll('button.t').forEach((b) => b.addEventListener('click', () => {
   if (editing) editing.blur();
   const t = b.dataset.tool;
   if (t === 'image') return $('#file').click();
+  if (t === 'painter' && tool === 'painter') clip = null;      // clicking Format again picks a fresh style
   tool = t; sel = null;
   document.querySelectorAll('button.t').forEach((x) => x.classList.toggle('on', x === b));
   syncControls(); draw();
 }));
 $('#color').addEventListener('input', (e) => {
   const it = sel != null ? byId(sel) : null;
-  if (it && it.color !== undefined) it.color = e.target.value; else if (colors[tool]) colors[tool] = e.target.value;
+  if (it && it.color !== undefined) { it.color = e.target.value; it.styled = true; } else if (colors[tool]) colors[tool] = e.target.value;
   draw();
 });
 $('#size').addEventListener('input', (e) => {
   const v = Math.max(4, +e.target.value || 14), it = sel != null ? byId(sel) : null;
-  if (it && it.size) it.size = v; else textSize = v;
+  if (it && it.size) { it.size = v; it.styled = true; } else textSize = v;
   draw();
 });
 $('#zoom').addEventListener('change', (e) => { zoomF = +e.target.value; if (A) layout(); });
@@ -365,7 +420,7 @@ $('#discard').addEventListener('click', () => { items = []; sel = null; draw(); 
 $('#apply').addEventListener('click', () => {
   if (editing) editing.blur();
   if (!items.length) return;
-  const edits = items.map(({ id, lineId, isNew, ...rest }) => rest);
+  const edits = items.map(({ id, lineId, isNew, styled, ...rest }) => rest);
   send('streamlit:setComponentValue', { value: { nonce: Date.now() + Math.random(), page: A.page, edits }, dataType: 'json' });
 });
 $('#file').addEventListener('change', (e) => {
@@ -393,6 +448,7 @@ $('#file').addEventListener('change', (e) => {
   fr.readAsDataURL(f);
 });
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !editing && tool === 'painter' && clip) { clip = null; return draw(); }
   if (editing) return;
   if ((e.key === 'Delete' || e.key === 'Backspace') && sel != null) { e.preventDefault(); remove(sel); }
 });

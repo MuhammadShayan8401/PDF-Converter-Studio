@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import re
 from collections.abc import Callable
+from pathlib import Path
 
 import fitz  # PyMuPDF
 from PIL import Image
@@ -338,6 +339,7 @@ def _span_style(page: fitz.Page, rect: fitz.Rect) -> tuple[float, tuple, str]:
 
 def replace_text(data: bytes, find: str, repl: str, pages: list[int], case: bool = False) -> tuple[bytes, int]:
     """Cover each match with a white box and write the replacement in a similar style."""
+    repl = repl.translate(_CHAR_FIX).translate(_ASCII_FALLBACK)
     doc = _open(data)
     count = 0
     for p in pages:
@@ -392,7 +394,7 @@ _BASE14 = {  # family -> (regular, bold, italic, bold-italic)
 }
 
 
-def _base14(flags: int, name: str = "") -> str:
+def _style(flags: int, name: str = "") -> tuple[str, bool, bool]:
     n = name.lower()
     bold = bool(flags & 16) or "bold" in n
     ital = bool(flags & 2) or "italic" in n or "oblique" in n
@@ -402,7 +404,50 @@ def _base14(flags: int, name: str = "") -> str:
         fam = "ti"
     else:
         fam = "he"
+    return fam, bold, ital
+
+
+def _base14(flags: int, name: str = "") -> str:
+    fam, bold, ital = _style(flags, name)
     return _BASE14[fam][(1 if bold else 0) + (2 if ital else 0)]
+
+
+# Bundled Unicode fonts (Liberation: metric-compatible with Helvetica/Times/Courier). The built-in PDF fonts
+# only cover Latin-1, so dashes, bullets, curly quotes etc. vanished or turned into "?" after an edit.
+_FONT_DIR = Path(__file__).parent / "fonts"
+_LIB = {"he": "LiberationSans", "ti": "LiberationSerif", "co": "LiberationMono"}
+_STYLE_NAME = {(False, False): "Regular", (True, False): "Bold", (False, True): "Italic", (True, True): "BoldItalic"}
+
+_CHAR_FIX = {ord(c): "-" for c in "\u00ad\u2010\u2011\u2012\u2043\ufe63\uff0d"}          # hyphen look-alikes
+_CHAR_FIX.update({ord(c): " " for c in "\u00a0\u2007\u2009\u202f\u2002\u2003"})            # odd spaces
+_CHAR_FIX.update({ord(c): None for c in "\u200b\u200c\u200d\u2060\ufeff"})                  # zero-width
+_ASCII_FALLBACK = {0x2013: "-", 0x2014: "-", 0x2212: "-", 0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"',
+                   0x2022: "*", 0x2026: "..."}                                               # only without bundled fonts
+
+
+def _pick_font(flags: int, name: str = ""):
+    """Return (pdf font name, fitz.Font or None). Falls back to the built-in font if the TTFs are missing."""
+    fam, bold, ital = _style(flags, name)
+    base = _BASE14[fam][(1 if bold else 0) + (2 if ital else 0)]
+    path = _FONT_DIR / f"{_LIB[fam]}-{_STYLE_NAME[(bold, ital)]}.ttf"
+    if path.exists():
+        return "u" + base, path
+    return base, None
+
+
+def _clean(text: str, font) -> tuple[str, bool]:
+    """Normalise look-alike characters and replace anything the font cannot draw with '?' (flagged)."""
+    text = text.translate(_CHAR_FIX)
+    if font is None:
+        text = text.translate(_ASCII_FALLBACK)
+        return _latin(text)
+    out, lossy = [], False
+    for c in text:
+        if c == "\n" or font.has_glyph(ord(c)):
+            out.append(c)
+        else:
+            out.append("?"); lossy = True
+    return "".join(out), lossy
 
 
 def page_model(data: bytes, index: int, zoom: float = 2.0) -> dict:
@@ -467,14 +512,27 @@ def apply_edits(data: bytes, index: int, edits: list[dict]) -> tuple[bytes, list
         except (TypeError, AttributeError):
             page.apply_redactions()
 
+    registered: set[str] = set()
+    cache: dict[str, fitz.Font] = {}
+
+    def font_for(flags: int, name: str):
+        alias, path = _pick_font(flags, name)
+        if path is None:
+            return alias, None
+        if alias not in registered:
+            page.insert_font(fontname=alias, fontfile=str(path))
+            cache[alias] = fitz.Font(fontfile=str(path))
+            registered.add(alias)
+        return alias, cache[alias]
+
     for e in edits:
         kind = e["type"]
         if kind in ("replace", "text"):
-            text, lossy = _latin(e["text"])
+            fn, font = font_for(int(e.get("flags", 0)), e.get("font", ""))
+            text, lossy = _clean(e["text"], font)
             if lossy:
-                warnings.append("Some characters aren't supported by the built-in fonts and became '?'.")
+                warnings.append("Some characters aren't supported by the font and became '?'.")
             size = float(e["size"])
-            fn = _base14(int(e.get("flags", 0)), e.get("font", "")) if kind == "replace" else "helv"
             if kind == "replace":
                 x, y = float(e["origin"][0]), float(e["origin"][1])
             else:
