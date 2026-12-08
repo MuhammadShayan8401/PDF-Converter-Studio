@@ -13,6 +13,7 @@
            padding: 6px 10px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
   button:hover:not(:disabled) { border-color: var(--accent); }
   button:disabled { opacity: .45; cursor: default; }
+  #apply { min-width: 8.8em; justify-content: center; }   /* fixed width: the label changes while you type */
   button.on, button.primary { background: var(--accent); color: var(--on-accent); border-color: transparent; }
   button svg { width: 16px; height: 16px; }
   input[type=color] { width: 34px; height: 32px; padding: 1px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
@@ -128,6 +129,7 @@ window.addEventListener('resize', () => { if (A) layout(); });
 
 // ---- drawing
 const px = (v) => v * disp + 'px';
+const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; };
 const place = (el, r) => { el.style.left = px(r[0]); el.style.top = px(r[1]); el.style.width = px(r[2] - r[0]); el.style.height = px(r[3] - r[1]); };
 const family = (flags, name = '') => /mono|courier/i.test(name) || flags & 8 ? '"Courier New", monospace' : /times|serif/i.test(name) && !/sans/i.test(name) || flags & 4 ? '"Times New Roman", serif' : 'Arial, Helvetica, sans-serif';
 
@@ -145,7 +147,7 @@ function draw() {
   for (const it of items) layer.append(renderItem(it));
   const n = items.length;
   $('#apply').textContent = n ? `Apply ${n} change${n > 1 ? 's' : ''}` : 'Apply';
-  $('#apply').disabled = !n; $('#undo').disabled = !n; $('#discard').disabled = !n;
+  $('#undo').disabled = !n; $('#discard').disabled = !n;   // Apply stays clickable: pressing it commits a box you are still typing in
   $('#hint').textContent = HINTS[tool];
   fitFrame();
 }
@@ -169,7 +171,7 @@ function renderItem(it) {
     el.append(s);
   } else {
     place(el, it.rect);
-    if (it.type === 'highlight') { el.style.background = it.color; el.style.opacity = '.4'; }
+    if (it.type === 'highlight') el.style.background = rgba(it.color, 0.4);
     if (it.type === 'cover') el.style.background = it.color;
     if (it.type === 'image') { const im = document.createElement('img'); im.src = it.data; el.append(im); }
     if (sel === it.id) { const h = document.createElement('div'); h.className = 'rs'; el.append(h); }
@@ -183,29 +185,72 @@ const toPt = (e) => { const r = page.getBoundingClientRect(); return [(e.clientX
 const byId = (id) => items.find((i) => i.id === id);
 const remove = (id) => { items = items.filter((i) => i.id !== id); if (sel === id) sel = null; draw(); };
 
+let skipClick = false;
+const itemElOf = (it) => layer.querySelector(`.it[data-id="${it.id}"]`);
+function itemAtEvent(e) {                       // top-most item under the pointer (by screen position)
+  for (let i = items.length - 1; i >= 0; i--) {
+    const el = itemElOf(items[i]); if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) return items[i];
+  }
+  return null;
+}
+function lineAt(pt) {                           // smallest text line containing the point
+  let best = null, area = Infinity;
+  for (const L of A.lines) {
+    const r = L.rect;
+    if (pt[0] >= r[0] && pt[0] <= r[2] && pt[1] >= r[1] && pt[1] <= r[3]) {
+      const a = (r[2] - r[0]) * (r[3] - r[1]);
+      if (a < area) { best = L; area = a; }
+    }
+  }
+  return best;
+}
+
+// Taps are detected from pointer coordinates, not from `click` events: pointerdown redraws the layer,
+// which removes the element under the mouse, and the browser then never delivers a click.
+// Editors open on pointerup because opening on pointerdown loses focus to the browser straight away.
+let down = null, closedByTap = false, lastTap = { t: 0, x: 0, y: 0 };
 page.addEventListener('pointerdown', (e) => {
   if (!A || e.button > 0) return;
-  if (editing) { if (e.target === editing) return; editing.blur(); }   // commit, then handle this click
-  const t = e.target, itemEl = t.closest('.it'), pt = toPt(e);
-  if (itemEl) {
-    const it = byId(+itemEl.dataset.id);
-    if (t.classList.contains('del')) return remove(it.id);
+  skipClick = false; closedByTap = false;
+  let t = e.target;
+  if (editing) { if (t === editing) return; editing.blur(); closedByTap = true; t = document.elementFromPoint(e.clientX, e.clientY) || t; }
+  down = { x: e.clientX, y: e.clientY };
+  const el = t.closest && t.closest('.it');
+  if (el) {
+    const it = byId(+el.dataset.id);
+    if (!it) return;
+    if (t.classList.contains('del')) { skipClick = true; return remove(it.id); }
     sel = it.id; syncControls();
-    if (it.type === 'replace') { draw(); return openEditor({ kind: 'replace', line: A.lines[it.lineId], item: it }); }
+    if (it.type === 'replace') return draw();          // the editor opens on pointerup
+    skipClick = true;
     if (t.classList.contains('rs')) return startResize(it, e);
     draw(); return startDrag(it, e);
   }
-  const hit = t.closest('.hit');
-  if (hit && tool === 'edit') { const L = A.lines[+hit.dataset.line]; sel = null; return openEditor({ kind: 'replace', line: L }); }
   sel = null; syncControls();
-  if (tool === 'text') return createText(pt);
-  if (tool === 'highlight' || tool === 'cover') return startRubber(pt);
+  if (tool === 'highlight' || tool === 'cover') { skipClick = true; return startRubber(toPt(e)); }
   draw();
 });
-page.addEventListener('dblclick', (e) => {
-  const itemEl = e.target.closest('.it'); if (!itemEl || editing) return;
-  const it = byId(+itemEl.dataset.id);
-  if (it && it.type === 'text') openEditor({ kind: 'text', item: it });
+window.addEventListener('pointerup', (e) => {
+  const d = down; down = null;
+  if (!d || !A || editing) return;
+  if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 4) return;      // it was a drag, not a tap
+  if (skipClick) {                                                    // tap on a text item: double tap edits it
+    const it = itemAtEvent(e), now = Date.now();
+    if (it && it.type === 'text' && now - lastTap.t < 450 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 10) {
+      lastTap.t = 0; return openEditor({ kind: 'text', item: it });
+    }
+    lastTap = { t: now, x: e.clientX, y: e.clientY }; return;
+  }
+  const it = itemAtEvent(e);
+  if (it) {
+    if (it.type === 'replace') openEditor({ kind: 'replace', line: A.lines[it.lineId], item: it });
+    return;
+  }
+  const pt = toPt(e);
+  if (tool === 'edit') { const L = lineAt(pt); if (L) openEditor({ kind: 'replace', line: L }); }
+  else if (tool === 'text' && !closedByTap) createText(pt);   // a tap that only closed a text box doesn't start another
 });
 
 function track(onMove, onUp) {
@@ -282,7 +327,7 @@ function openEditor({ kind, line, item }) {
   });
   ta.addEventListener('blur', () => finish(true));
   editing = ta;
-  layer.append(ta); ta.focus(); ta.select();
+  layer.append(ta); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 
 // ---- toolbar
@@ -319,6 +364,7 @@ $('#undo').addEventListener('click', () => { items.pop(); sel = null; draw(); })
 $('#discard').addEventListener('click', () => { items = []; sel = null; draw(); });
 $('#apply').addEventListener('click', () => {
   if (editing) editing.blur();
+  if (!items.length) return;
   const edits = items.map(({ id, lineId, isNew, ...rest }) => rest);
   send('streamlit:setComponentValue', { value: { nonce: Date.now() + Math.random(), page: A.page, edits }, dataType: 'json' });
 });
@@ -329,8 +375,15 @@ $('#file').addEventListener('change', (e) => {
   fr.onload = () => {
     const im = new Image();
     im.onload = () => {
-      const w = A.pw * 0.3, h = w * im.naturalHeight / im.naturalWidth;
-      const it = { id: nextId++, type: 'image', data: fr.result, rect: [(A.pw - w) / 2, (A.ph - h) / 2, (A.pw + w) / 2, (A.ph + h) / 2] };
+      const k = Math.min(1, 1600 / Math.max(im.naturalWidth, im.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.round(im.naturalWidth * k); c.height = Math.round(im.naturalHeight * k);
+      const g = c.getContext('2d'), alpha = /png|gif|webp|svg/.test(f.type);
+      if (!alpha) { g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); }
+      g.drawImage(im, 0, 0, c.width, c.height);
+      const data = alpha ? c.toDataURL('image/png') : c.toDataURL('image/jpeg', 0.9);
+      const w = A.pw * 0.3, h = w * c.height / c.width;
+      const it = { id: nextId++, type: 'image', data, rect: [(A.pw - w) / 2, (A.ph - h) / 2, (A.pw + w) / 2, (A.ph + h) / 2] };
       items.push(it); sel = it.id; tool = 'edit';
       document.querySelectorAll('button.t').forEach((x) => x.classList.toggle('on', x.dataset.tool === 'edit'));
       syncControls(); draw();
