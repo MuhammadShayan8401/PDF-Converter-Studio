@@ -322,42 +322,202 @@ def add_page_numbers(data: bytes, pages: list[int], fmt: str, position: str, siz
 # --------------------------------------------------------------------------- #
 # Editing existing text / annotating
 # --------------------------------------------------------------------------- #
-def _span_style(page: fitz.Page, rect: fitz.Rect) -> tuple[float, tuple, str]:
+def _span_style(page: fitz.Page, rect: fitz.Rect) -> tuple[float, tuple, int, str]:
+    """(size, rgb, pdf flags, font name) of the text under `rect`."""
     for block in page.get_text("dict")["blocks"]:
         for line in block.get("lines", []):
             for sp in line["spans"]:
                 if fitz.Rect(sp["bbox"]).intersects(rect) and sp["text"].strip():
                     c = sp["color"]
                     rgb = (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
-                    f = sp["flags"]
-                    bold = bool(f & 16)
-                    name = ("cobo" if bold else "cour") if f & 8 else ("tibo" if bold else "tiro") if f & 4 \
-                        else ("hebo" if bold else "helv")
-                    return sp["size"], rgb, name
-    return 11.0, (0, 0, 0), "helv"
+                    return sp["size"], rgb, int(sp["flags"]), sp.get("font", "")
+    return 11.0, (0, 0, 0), 0, ""
+
+
+def _bg_color(page: fitz.Page, rect: fitz.Rect) -> tuple[float, float, float]:
+    """Page colour just outside `rect` (median of the four corners), so the patch blends in."""
+    try:
+        m = 1.5
+        clip = fitz.Rect(rect.x0 - m, rect.y0 - m, rect.x1 + m, rect.y1 + m) & page.rect
+        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=clip, alpha=False)
+        pts = [(0, 0), (pix.width - 1, 0), (0, pix.height - 1), (pix.width - 1, pix.height - 1)]
+        px = [pix.pixel(x, y) for x, y in pts]
+        med = lambda i: sorted(p[i] for p in px)[1] / 255  # noqa: E731
+        return (med(0), med(1), med(2))
+    except Exception:  # noqa: BLE001
+        return (1, 1, 1)
+
+
+class _Fonts:
+    """Hands out (alias, fitz.Font) for the bundled Unicode fonts. Fonts are measured first and registered on the
+    page with `register()` - call that after any redaction, because applying redactions rewrites the page."""
+
+    def __init__(self, page: fitz.Page):
+        self.page, self.paths, self.cache, self.done = page, {}, {}, set()
+
+    def get(self, flags: int, name: str = ""):
+        alias, path = _pick_font(flags, name)
+        if path is None:
+            return alias, None
+        if alias not in self.cache:
+            self.cache[alias] = fitz.Font(fontfile=str(path))
+            self.paths[alias] = str(path)
+        return alias, self.cache[alias]
+
+    def register(self) -> None:
+        for alias, path in self.paths.items():
+            if alias not in self.done:
+                self.page.insert_font(fontname=alias, fontfile=path)
+                self.done.add(alias)
+
+
+def _page_lines(page: fitz.Page) -> list[dict]:
+    """Every text line with its characters (box, baseline origin and span style)."""
+    out = []
+    for b in page.get_text("rawdict")["blocks"]:
+        for ln in b.get("lines", []):
+            chars = []
+            for sp in ln["spans"]:
+                c = sp["color"]
+                rgb = (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
+                for ch in sp["chars"]:
+                    chars.append({"c": ch["c"], "bbox": fitz.Rect(ch["bbox"]), "origin": ch["origin"], "rgb": rgb,
+                                  "flags": int(sp["flags"]), "font": sp.get("font", ""), "size": sp["size"], "span": id(sp)})
+            if chars:
+                out.append({"bbox": fitz.Rect(ln["bbox"]), "chars": chars})
+    return out
+
+
+def _replace_rects(page: fitz.Page, rects: list[fitz.Rect], repl: str) -> int:
+    """Replace text matches with `repl`, in the same size, colour and a similar font.
+
+    A PDF text run cannot be cut in the middle without the rest of the run sliding left, so for each line with a
+    match the line is cut at the first match and everything after it is re-typed word by word. Words keep their
+    own style and move by exactly the width difference, like a real text editor. The patch uses the page colour."""
+    lines = _page_lines(page)
+    fonts = _Fonts(page)
+    by_line: dict[int, list[fitz.Rect]] = {}
+    loose: list[fitz.Rect] = []
+    for r in rects:
+        cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
+        hit = next((i for i, l in enumerate(lines) if l["bbox"].x0 - 1 <= cx <= l["bbox"].x1 + 1
+                    and l["bbox"].y0 - 1 <= cy <= l["bbox"].y1 + 1), None)
+        (by_line.setdefault(hit, []) if hit is not None else loose).append(r)
+
+    plan: list[tuple[float, float, str, str, float, tuple]] = []     # x, baseline y, text, font alias, size, rgb
+    cuts: list[tuple[fitz.Rect, tuple]] = []
+
+    def measure(text, flags, name, size):
+        fn, font = fonts.get(flags, name)
+        t, _ = _clean(text, font)
+        w = font.text_length(t, fontsize=size) if font else fitz.get_text_length(t, fontname=fn, fontsize=size)
+        return fn, t, w
+
+    for li, rs in by_line.items():
+        ln = lines[li]
+        ch = ln["chars"]
+        ranges = []
+        for r in sorted(rs, key=lambda q: q.x0):
+            idx = [i for i, c in enumerate(ch) if r.x0 - 0.5 <= (c["bbox"].x0 + c["bbox"].x1) / 2 <= r.x1 + 0.5]
+            if idx:
+                ranges.append((idx[0], idx[-1] + 1))
+        if not ranges:
+            continue
+        first, last = ranges[0][0], ch[-1]
+        cut = fitz.Rect(ch[first]["bbox"].x0 + 0.9, ln["bbox"].y0 + 0.4, last["bbox"].x1 - 0.9, ln["bbox"].y1 - 0.4)
+        bg_rect = fitz.Rect(ch[first]["bbox"].x0, ln["bbox"].y0, last["bbox"].x1, ln["bbox"].y1)
+        cuts.append((cut, _bg_color(page, bg_rect)))
+        limit = page.rect.x1 - 12
+
+        def build(scale: float):
+            res, delta, prev = [], 0.0, first
+            def words(seq, shift):
+                cur = None
+                for c in seq + [None]:
+                    if c is None or c["c"].isspace() or (cur and c["span"] != cur["span"]):
+                        if cur:
+                            res.append((cur["x"] + shift, cur["y"], cur["t"], cur["flags"], cur["font"], cur["size"], cur["rgb"]))
+                            cur = None
+                        if c is None or c["c"].isspace():
+                            continue
+                    if cur is None:
+                        cur = {"x": c["origin"][0], "y": c["origin"][1], "t": "", "span": c["span"], "flags": c["flags"],
+                               "font": c["font"], "size": c["size"], "rgb": c["rgb"]}
+                    cur["t"] += c["c"]
+            for a, b in ranges:
+                words(ch[prev:a], delta)
+                st = ch[a]
+                size = st["size"] * scale
+                _, _, w_new = measure(repl, st["flags"], st["font"], size)
+                res.append((st["origin"][0] + delta, st["origin"][1], repl, st["flags"], st["font"], size, st["rgb"]))
+                delta += w_new - (ch[b - 1]["bbox"].x1 - ch[a]["bbox"].x0)
+                prev = b
+            words(ch[prev:], delta)
+            end = max((x + measure(t, f, n, sz)[2] for x, _, t, f, n, sz, _ in res), default=0)
+            return res, end
+
+        scale = 1.0
+        res, end = build(scale)
+        while end > limit and scale > 0.6:
+            scale -= 0.1
+            res, end = build(scale)
+        for x, y, t, flags, name, size, rgb in res:
+            fn, text, _ = measure(t, flags, name, size)
+            plan.append((x, y, text, fn, size, rgb))
+
+    for r in loose:        # no line found (e.g. odd layouts): simple patch + text at the match
+        size, rgb, flags, name = _span_style(page, r)
+        fn, text, w = measure(repl, flags, name, size)
+        if w > r.width:
+            size = max(size * r.width / w, size * 0.5)
+            fn, text, w = measure(repl, flags, name, size)
+        cuts.append((fitz.Rect(r.x0 + 0.9, r.y0 + 0.4, max(r.x1, r.x0 + w) - 0.9, r.y1 - 0.4), _bg_color(page, r)))
+        plan.append((r.x0, r.y1 - (r.height - size) / 2 - size * 0.2, text, fn, size, rgb))
+
+    for rect, bg in cuts:
+        page.add_redact_annot(rect, fill=bg)
+    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=0)
+    fonts.register()
+    for x, y, text, fn, size, rgb in plan:
+        page.insert_text((x, y), text, fontname=fn, fontsize=size, color=rgb)
+    return len(rects)
 
 
 def replace_text(data: bytes, find: str, repl: str, pages: list[int], case: bool = False) -> tuple[bytes, int]:
-    """Cover each match with a white box and write the replacement in a similar style."""
-    repl = repl.translate(_CHAR_FIX).translate(_ASCII_FALLBACK)
+    """Cover each match with a patch in the page colour and write the replacement in a similar style."""
     doc = _open(data)
     count = 0
     for p in pages:
         page = doc[p - 1]
         rects = search(page, find, case)
-        if not rects:
-            continue
-        for r in rects:
-            size, rgb, fn = _span_style(page, r)
-            need = fitz.get_text_length(repl, fontname=fn, fontsize=size) + 2
-            if need > r.width:  # shrink up to 50%, then widen the box
-                size = max(size * r.width / need, size * 0.5)
-                need = fitz.get_text_length(repl, fontname=fn, fontsize=size) + 2
-            box = fitz.Rect(r.x0, r.y0, max(r.x1, r.x0 + need), r.y1)
-            page.add_redact_annot(box, text=repl, fontname=fn, fontsize=size, text_color=rgb,
-                                  fill=(1, 1, 1), align=fitz.TEXT_ALIGN_LEFT)
-            count += 1
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=0)
+        if rects:
+            count += _replace_rects(page, rects, repl)
+    return _save(doc), count
+
+
+def find_all(data: bytes, term: str, pages: list[int], case: bool = False) -> list[dict]:
+    """Every match with its page, box and the line of text it sits in (for the preview list)."""
+    doc = _open(data)
+    out: list[dict] = []
+    if not term:
+        return out
+    for p in pages:
+        page = doc[p - 1]
+        for r in search(page, term, case):
+            line = page.get_textbox(fitz.Rect(page.rect.x0, r.y0 + 1, page.rect.x1, r.y1 - 1)).replace("\n", " ").strip()
+            out.append({"page": p, "rect": tuple(round(v, 2) for v in r), "context": " ".join(line.split())[:140]})
+    return out
+
+
+def replace_matches(data: bytes, matches: list[dict], repl: str) -> tuple[bytes, int]:
+    """Replace only the given matches (as returned by find_all)."""
+    doc = _open(data)
+    by_page: dict[int, list[fitz.Rect]] = {}
+    for m in matches:
+        by_page.setdefault(m["page"], []).append(fitz.Rect(*m["rect"]))
+    count = 0
+    for p, rects in by_page.items():
+        count += _replace_rects(doc[p - 1], rects, repl)
     return _save(doc), count
 
 
@@ -477,13 +637,42 @@ def page_model(data: bytes, index: int, zoom: float = 2.0) -> dict:
                 "font": main["font"],
                 "flags": main["flags"],
             })
+    try:
+        from pdf_extra import page_fields
+        fields = page_fields(page)
+    except Exception:  # noqa: BLE001
+        fields = []
     return {"img": img, "pw": page.rect.width, "ph": page.rect.height, "zoom": zoom,
-            "lines": lines, "rotation": page.rotation}
+            "lines": lines, "rotation": page.rotation, "fields": fields}
 
 
 def _latin(text: str) -> tuple[str, bool]:
     ok = "".join(c if (c == "\n" or 32 <= ord(c) <= 255) else "?" for c in text)
     return ok, ok != text
+
+
+def _draw_shape(page: fitz.Page, e: dict) -> None:
+    import math
+
+    col, w = hex_to_rgb(e["color"]), float(e.get("width", 2))
+    fill = col if e.get("fill") else None
+    kind = e["kind"]
+    if kind in ("rect", "ellipse"):
+        r = fitz.Rect(*[float(v) for v in e["rect"]]).normalize()
+        (page.draw_rect if kind == "rect" else page.draw_oval)(r, color=col, fill=fill, width=w,
+                                                               fill_opacity=0.25 if fill else 1, lineJoin=1)
+        return
+    p0, p1 = fitz.Point(*[float(v) for v in e["p0"]]), fitz.Point(*[float(v) for v in e["p1"]])
+    if kind == "arrow":
+        ang = math.atan2(p1.y - p0.y, p1.x - p0.x)
+        head = max(8.0, w * 4.5)
+        a1 = fitz.Point(p1.x - head * math.cos(ang - 0.45), p1.y - head * math.sin(ang - 0.45))
+        a2 = fitz.Point(p1.x - head * math.cos(ang + 0.45), p1.y - head * math.sin(ang + 0.45))
+        base = fitz.Point((a1.x + a2.x) / 2, (a1.y + a2.y) / 2)   # stop the shaft at the head's base
+        page.draw_line(p0, base, color=col, width=w, lineCap=1)
+        page.draw_polyline([a1, p1, a2], color=col, fill=col, width=0.5, closePath=True)
+    else:
+        page.draw_line(p0, p1, color=col, width=w, lineCap=1)
 
 
 def apply_edits(data: bytes, index: int, edits: list[dict]) -> tuple[bytes, list[str]]:
@@ -496,6 +685,7 @@ def apply_edits(data: bytes, index: int, edits: list[dict]) -> tuple[bytes, list
     rect = lambda r: fitz.Rect(*[float(v) for v in r])  # noqa: E731
 
     removed = False
+    fields: list[dict] = []
     for e in edits:
         if e["type"] == "replace":
             r = rect(e["rect"])
@@ -512,18 +702,12 @@ def apply_edits(data: bytes, index: int, edits: list[dict]) -> tuple[bytes, list
         except (TypeError, AttributeError):
             page.apply_redactions()
 
-    registered: set[str] = set()
-    cache: dict[str, fitz.Font] = {}
+    fonts = _Fonts(page)
 
     def font_for(flags: int, name: str):
-        alias, path = _pick_font(flags, name)
-        if path is None:
-            return alias, None
-        if alias not in registered:
-            page.insert_font(fontname=alias, fontfile=str(path))
-            cache[alias] = fitz.Font(fontfile=str(path))
-            registered.add(alias)
-        return alias, cache[alias]
+        alias, font = fonts.get(flags, name)
+        fonts.register()
+        return alias, font
 
     for e in edits:
         kind = e["type"]
@@ -545,4 +729,26 @@ def apply_edits(data: bytes, index: int, edits: list[dict]) -> tuple[bytes, list
         elif kind == "image":
             raw = base64.b64decode(e["data"].split(",", 1)[-1])
             page.insert_image(rect(e["rect"]), stream=raw)
+        elif kind == "pen":
+            pts = [fitz.Point(float(x), float(y)) for x, y in e["pts"]]
+            col, w = hex_to_rgb(e["color"]), float(e.get("width", 2))
+            if len(pts) == 1:
+                page.draw_circle(pts[0], w / 2, color=col, fill=col)
+            elif len(pts) > 1:
+                sh = page.new_shape()
+                sh.draw_polyline(pts)
+                sh.finish(color=col, fill=None, width=w, closePath=False, lineCap=1, lineJoin=1)
+                sh.commit()
+        elif kind == "shape":
+            _draw_shape(page, e)
+        elif kind == "note":
+            ann = page.add_text_annot(fitz.Point(float(e["x"]), float(e["y"])), e.get("text", ""), icon="Note")
+            ann.set_colors(stroke=hex_to_rgb(e.get("color", "#ffd60a")))
+            ann.update()
+        elif kind == "field":
+            fields.append({"name": e["name"], "value": e["value"]})
+    if fields:
+        from pdf_extra import fill_fields
+        if fill_fields(page, fields) < len({f["name"] for f in fields}):
+            warnings.append("Some form fields couldn't be filled.")
     return _save(doc), sorted(set(warnings))

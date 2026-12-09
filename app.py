@@ -24,6 +24,7 @@ import ai_tools
 import ocr_tools
 import session_store
 import ui_pages
+import ui_tools
 from ai_tools import AI_TOOLS
 from converters import (office_to_pdf, pdf_to_excel, pdf_to_jpg, pdf_to_pptx, pdf_to_word,
                         zip_files)
@@ -49,9 +50,9 @@ st.markdown(
 # Conversion registry  (icons are Material Symbols names)
 # --------------------------------------------------------------------------- #
 CONVERTERS = {
-    "jpg2pdf": dict(title="JPG to PDF", icon="image", group="Convert to PDF",
-                    types=["jpg", "jpeg", "png"], multi=True,
-                    desc="Combine JPG/PNG images into a PDF."),
+    "jpg2pdf": dict(title="Images to PDF", icon="image", group="Convert to PDF",
+                    types=["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"], multi=True,
+                    desc="Combine JPG, PNG, WebP and other images into a PDF."),
     "word2pdf": dict(title="Word to PDF", icon="description", group="Convert to PDF",
                      types=["doc", "docx", "odt", "rtf"], multi=True,
                      desc="Turn Word documents into PDFs, keeping the layout."),
@@ -388,6 +389,30 @@ def redact_page() -> None:
     ui_pages.redact_tool()
 
 
+def compress_page() -> None:
+    ui_tools.compress_tool()
+
+
+def split_page() -> None:
+    ui_tools.split_tool()
+
+
+def protect_page() -> None:
+    ui_tools.protect_tool()
+
+
+def images_page() -> None:
+    ui_tools.images_tool()
+
+
+def text_page() -> None:
+    ui_tools.text_tool()
+
+
+def crop_page() -> None:
+    ui_tools.crop_tool()
+
+
 def history_page() -> None:
     session_store.render(on_edit=send_to_editor)
 
@@ -402,6 +427,18 @@ EDIT_PAGE = _add("PDF tools", edit_page, "Edit PDF", "edit_document", "edit-pdf"
                  "Edit text right on the page, add text and images, highlight, reorder and delete pages, watermark.")
 _add("PDF tools", _converter_fn("pdfocr"), CONVERTERS["pdfocr"]["title"], CONVERTERS["pdfocr"]["icon"],
      "pdfocr", CONVERTERS["pdfocr"]["desc"])
+_add("Convert from PDF", text_page, "PDF to Text / Markdown / HTML", "article", "pdf-text",
+     "Turn a PDF into plain text, Markdown (headings, lists, tables) or a web page.")
+_add("PDF tools", compress_page, "Compress PDF", "compress", "compress",
+     "Shrink PDFs for email and uploads with a quality slider and before/after sizes.")
+_add("PDF tools", split_page, "Split PDF", "call_split", "split",
+     "Split by page ranges, every N pages, or one file per page. Download as a ZIP.")
+_add("PDF tools", protect_page, "Password / Unlock", "lock", "protect",
+     "Add a password and restrict printing, copying or editing - or remove an existing password.")
+_add("PDF tools", images_page, "Extract images", "photo_library", "extract-images",
+     "Pull every embedded picture out of a PDF in its original quality.")
+_add("PDF tools", crop_page, "Crop & resize", "crop", "crop-resize",
+     "Trim margins, auto-crop to content, or move pages to A4, Letter and other paper sizes.")
 _add("PDF tools", metadata_page, "Edit metadata", "sell", "metadata",
      "Change the title, author and keywords inside a PDF, or strip all metadata.")
 _add("PDF tools", redact_page, "Redact PDF", "visibility_off", "redact",

@@ -270,11 +270,40 @@ def _thumbs(data: bytes) -> list[bytes]:
     return P.thumbnails(data)
 
 
-def _push(state: dict, data: bytes) -> None:
+def _push(state: dict, data: bytes, page: int | None = None) -> None:
+    """Record a new version. `page` lets undo/redo jump back to the page that changed."""
     state["versions"].append(data)
+    state.setdefault("pages", []).append(page)
+    state["redo"] = []                                   # a new change ends the redo chain
     if len(state["versions"]) > MAX_VERSIONS:
         state["versions"].pop(1)  # keep the original at index 0
+        if state["pages"]:
+            state["pages"].pop(0)
     state["n"] += 1
+    st.rerun()
+
+
+def _undo(state: dict) -> None:
+    if len(state["versions"]) <= 1:
+        return
+    data = state["versions"].pop()
+    page = state["pages"].pop() if state.get("pages") else None
+    state.setdefault("redo", []).append((data, page))
+    state["n"] += 1
+    if page:
+        st.session_state["ve_goto"] = page
+    st.rerun()
+
+
+def _redo(state: dict) -> None:
+    if not state.get("redo"):
+        return
+    data, page = state["redo"].pop()
+    state["versions"].append(data)
+    state.setdefault("pages", []).append(page)
+    state["n"] += 1
+    if page:
+        st.session_state["ve_goto"] = page
     st.rerun()
 
 
@@ -313,13 +342,39 @@ def _page_model(data: bytes, index: int) -> dict:
     return P.page_model(data, index)
 
 
+def _ai_available() -> bool:
+    return ai_tools.genai is not None and bool(ai_tools._secret_key())
+
+
+def _run_ai_rewrite(req: dict) -> None:
+    """Handle a 'rewrite this text' request from the editor and hand the answer back through the next render."""
+    import ai_more
+
+    out = {"id": req.get("reqId")}
+    qc = ai_more.quick_client()
+    if qc is None:
+        out["error"] = "AI isn't set up on this server (no Gemini key)."
+    else:
+        try:
+            with st.spinner("Asking Gemini…"):
+                out["text"] = ai_more.rewrite_text(qc[0], qc[1], str(req.get("text", ""))[:4000], str(req.get("mode", "")))
+        except Exception as e:  # noqa: BLE001
+            out["error"] = f"AI request failed: {str(e)[:100]}"
+    st.session_state["ve_ai"] = out
+    st.rerun()
+
+
 def _go_page(delta: int, n: int) -> None:
     st.session_state["ve_page"] = min(max(st.session_state.get("ve_page", 1) + delta, 1), n)
 
 
 def _tab_visual(state: dict, cur: bytes, n: int) -> None:
-    st.caption("Work directly on the page: click a line to retype it, add text, highlight, cover or place "
-               "an image, then press Apply. Edits go to the page you are viewing, so Apply before changing page.")
+    st.caption("Work directly on the page: click a line to retype it, or use the toolbar to add text, highlight, cover, "
+               "draw, place shapes, notes, images and signatures, or fill form fields. Drag a box to select several "
+               "items. Press Apply to save the changes to the page you are viewing. Ctrl+Z also undoes earlier applied "
+               "changes, even on other pages.")
+    if "ve_goto" in st.session_state:                      # set by undo/redo so you land on the page that changed
+        st.session_state["ve_page"] = int(st.session_state.pop("ve_goto"))
     st.session_state["ve_page"] = min(max(st.session_state.get("ve_page", 1), 1), n)
     c1, c2, c3, _ = st.columns([1, 1, 2, 4], vertical_alignment="bottom")
     c1.button("Previous", icon=":material/chevron_left:", on_click=_go_page, args=(-1, n),
@@ -345,8 +400,17 @@ def _tab_visual(state: dict, cur: bytes, n: int) -> None:
 
     token = f"{state['key']}|{state['n']}|{len(state['versions'])}|{page_no}"
     result = _page_editor(model=model, page=page_no, token=token, default=None,
-                          key=f"ve_{state['n']}_{len(state['versions'])}_{page_no}")
-    if result and result.get("edits") and result["nonce"] not in state.setdefault("ve_done", set()):
+                          key=f"ve_{state['n']}_{len(state['versions'])}_{page_no}",
+                          hostUndo=len(state["versions"]) > 1, hostRedo=bool(state.get("redo")),
+                          aiEnabled=_ai_available(), ai=st.session_state.get("ve_ai"))
+    done = state.setdefault("ve_done", set())
+    if result and result.get("nonce") not in done and result.get("action") in ("undo", "redo"):
+        done.add(result["nonce"])
+        (_undo if result["action"] == "undo" else _redo)(state)
+    elif result and result.get("nonce") not in done and result.get("action") == "ai":
+        done.add(result["nonce"])
+        _run_ai_rewrite(result)
+    elif result and result.get("edits") and result["nonce"] not in done:
         state["ve_done"].add(result["nonce"])
         try:
             out, warns = P.apply_edits(cur, page_no - 1, result["edits"])
@@ -355,7 +419,7 @@ def _tab_visual(state: dict, cur: bytes, n: int) -> None:
             return
         extra = f" {' '.join(warns)}" if warns else ""
         st.session_state["edit_msg"] = f"Applied {len(result['edits'])} change(s) to page {page_no}.{extra}"
-        _push(state, out)
+        _push(state, out, page_no)
     st.caption("Retyped text uses a similar standard font, so it may not match the original typeface exactly. "
                "Cover boxes permanently remove the text underneath.")
 
@@ -438,22 +502,38 @@ def _tab_add(state: dict, cur: bytes, n: int) -> None:
 
 
 def _tab_replace(state: dict, cur: bytes, n: int) -> None:
-    st.caption("Finds the text, covers it with a white box and writes the new text in a similar "
-               "style. Best for fixing typos, names, dates and numbers.")
+    st.caption("Search the whole document (or part of it), review every match, untick the ones you want to keep, then "
+               "replace. The new text is written in the same size and colour, and the rest of the line moves with it.")
     c1, c2 = st.columns(2)
     find = c1.text_input("Find", key="rep_find")
     repl = c2.text_input("Replace with", key="rep_repl")
     case = st.checkbox("Case sensitive", key="rep_case")
     pages = _scope(n, "rep")
-    found = P.count_matches(cur, find, pages, case) if find and pages else 0
-    if find:
-        st.write(f"**{found}** match(es) in the selected pages.")
-    if st.button("Replace", type="primary", disabled=not (found and pages), key="rep_apply"):
-        out, cnt = P.replace_text(cur, find, repl, pages, case)
+    matches = P.find_all(cur, find, pages, case) if find and pages else []
+    if not find:
+        return
+    if not matches:
+        st.info("No matches in the selected pages.")
+        return
+    npg = len({m["page"] for m in matches})
+    st.write(f"**{len(matches)}** match(es) on **{npg}** page(s). Untick any you want to leave alone.")
+    sig = f"{state['key']}|{state['n']}|{len(state['versions'])}|{find}|{case}|{pages[:1]}|{pages[-1:]}|{len(matches)}"
+    df = pd.DataFrame({"Replace": True, "Page": [m["page"] for m in matches],
+                       "In context": [m["context"] for m in matches]})
+    edited = st.data_editor(df, hide_index=True, width="stretch", disabled=["Page", "In context"],
+                            height=min(380, 40 + 35 * len(df)), key=f"rep_tbl_{hash(sig)}",
+                            column_config={"Replace": st.column_config.CheckboxColumn(width="small"),
+                                           "Page": st.column_config.NumberColumn(width="small")})
+    chosen = [m for m, keep in zip(matches, edited["Replace"]) if keep]
+    pv_pages = sorted({m["page"] for m in chosen}) or sorted({m["page"] for m in matches})
+    pv = st.selectbox("Preview page", pv_pages, key=f"rep_pv_{hash(sig)}")
+    st.image(P.preview_boxes(cur, pv, [fitz.Rect(*m["rect"]) for m in chosen if m["page"] == pv]), width=480,
+             caption=f"Page {pv}: boxes show what will be replaced")
+    if st.button(f"Replace {len(chosen)} match(es)", type="primary", disabled=not chosen, key="rep_apply"):
+        out, cnt = P.replace_matches(cur, chosen, repl)
         st.session_state["edit_msg"] = f"Replaced {cnt} occurrence(s)."
-        _push(state, out)
-    st.caption("Limits: uses standard fonts (Latin text), and long replacements are shrunk to fit. "
-               "For scanned pages, run OCR first.")
+        _push(state, out, chosen[0]["page"])
+    st.caption("Tip: for scanned pages, run OCR first. Characters the bundled font lacks show as ?.")
 
 
 def _tab_highlight(state: dict, cur: bytes, n: int) -> None:
@@ -523,7 +603,7 @@ def edit_tool() -> None:
     key = f"{src_name}:{len(raw)}"
     state = st.session_state.get("edit")
     if not state or state["key"] != key:
-        state = {"key": key, "name": src_name, "versions": [raw], "n": 0}
+        state = {"key": key, "name": src_name, "versions": [raw], "n": 0, "pages": [], "redo": []}
         st.session_state["edit"] = state
         st.session_state["ve_page"] = 1
     cur = state["versions"][-1]
@@ -554,15 +634,16 @@ def edit_tool() -> None:
         _tab_stamp(state, cur, n)
 
     st.divider()
-    a, b, c, d = st.columns([1, 1, 2, 2])
+    a, a2, b, c, d = st.columns([1, 1, 1, 2, 2])
     changed = len(state["versions"]) > 1
-    if a.button("Undo", icon=":material/undo:", disabled=not changed, width="stretch"):
-        state["versions"].pop()
-        state["n"] += 1
-        st.rerun()
+    if a.button("Undo", icon=":material/undo:", disabled=not changed, width="stretch", key="ed_undo"):
+        _undo(state)
+    if a2.button("Redo", icon=":material/redo:", disabled=not state.get("redo"), width="stretch", key="ed_redo"):
+        _redo(state)
     if b.button("Reset", icon=":material/restart_alt:", disabled=not changed, width="stretch",
                 help="Go back to the original file"):
         state["versions"] = state["versions"][:1]
+        state["pages"], state["redo"] = [], []
         state["n"] += 1
         st.rerun()
     c.caption(f"{n} page(s) · {len(state['versions']) - 1} change(s) · {session_store.human(len(cur))}")

@@ -643,6 +643,12 @@ AI_TOOLS = {
                       desc="Summarise or translate a PDF and export it as Word, PDF or Markdown."),
     "tables": dict(title="Smart table extraction", icon="table_view",
                    desc="Pull tables out of PDFs - including scans and borderless tables."),
+    "extract": dict(title="Extract data to JSON / Excel", icon="data_object",
+                    desc="Pull chosen fields out of invoices, receipts, CVs and certificates into a table, with a check for made-up values."),
+    "compare": dict(title="Compare two PDFs", icon="compare",
+                    desc="See exactly what changed between two versions, with marked-up copies. An AI summary is optional."),
+    "quiz": dict(title="Quiz & flashcards", icon="quiz",
+                 desc="Turn notes or a chapter into a quiz and flashcards. Export to Anki or Markdown."),
 }
 
 
@@ -651,7 +657,13 @@ def render(tool: str, to_pdf: Callable):
     meta = AI_TOOLS[tool]
     st.header(f":material/{meta['icon']}: {meta['title']}")
     cfg = gemini_settings()
+    if tool == "compare":              # the comparison itself is local; the key is only needed for the AI summary
+        import ai_more
+        return ai_more.render_compare(cfg)
     _need_key(cfg)
+    if tool in ("extract", "quiz"):
+        import ai_more
+        return ai_more.render(tool, cfg)
     if tool == "chat":
         render_chat(cfg)
     elif tool == "summarize":
