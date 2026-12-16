@@ -1,35 +1,371 @@
 """
-Core PDF logic (no Streamlit): metadata, redaction and editing, built on PyMuPDF.
-All functions take and return PDF bytes so the UI can keep an undo stack.
+AI tools for PDF Converter Studio, powered by the Google Gemini API.
+
+  1. Chat with your PDF      - chunking + Gemini embeddings + in-memory vector search + Gemini answer
+  2. Summarise / Translate   - long-document aware, exports to DOCX / PDF / Markdown
+  3. Smart table extraction  - pdfplumber first, Gemini vision on pages where it finds nothing
+
+Core logic lives in plain functions (no Streamlit) so it can be tested; the render_*
+functions at the bottom are the UI.
 """
 from __future__ import annotations
 
 import io
+import json
+import os
 import re
-from collections.abc import Callable
-from pathlib import Path
+import time
+from collections.abc import Callable, Iterator
 
 import fitz  # PyMuPDF
-from PIL import Image
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:  # shown as a friendly message in the UI
+    genai = None
+    types = None
+
+FALLBACK_GEN_MODEL = "gemini-flash-latest"
+FALLBACK_EMB_MODEL = "gemini-embedding-001"
+
+LANGUAGES = [
+    "English", "Urdu", "Arabic", "Hindi", "Persian", "Turkish", "French", "German",
+    "Spanish", "Portuguese", "Italian", "Russian", "Chinese (Simplified)", "Japanese",
+    "Korean", "Indonesian", "Bengali",
+]
+RTL_LANGUAGES = {"Urdu", "Arabic", "Persian", "Hebrew"}
 
 
-def _open(data: bytes) -> fitz.Document:
-    return fitz.open(stream=data, filetype="pdf")
+# --------------------------------------------------------------------------- #
+# Gemini helpers
+# --------------------------------------------------------------------------- #
+_RETRYABLE = ("429", "500", "503", "unavailable", "overloaded", "resource_exhausted", "timeout")
 
 
-def _save(doc: fitz.Document) -> bytes:
-    return doc.tobytes(garbage=3, deflate=True)
+def _retry(fn: Callable, tries: int = 3):
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            if i == tries - 1 or not any(t in str(e).lower() for t in _RETRYABLE):
+                raise
+            time.sleep(2 * (2 ** i))
 
 
-def hex_to_rgb(h: str) -> tuple[float, float, float]:
-    h = h.lstrip("#")
-    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))  # type: ignore[return-value]
+def generate(client, model: str, contents, system: str | None = None,
+             temperature: float = 0.2, json_out: bool = False) -> str:
+    cfg = types.GenerateContentConfig(
+        system_instruction=system,
+        temperature=temperature,
+        response_mime_type="application/json" if json_out else None,
+    )
+    resp = _retry(lambda: client.models.generate_content(model=model, contents=contents, config=cfg))
+    return resp.text or ""
 
 
-def parse_pages(spec: str, n: int) -> list[int]:
-    """'1-3, 7' -> [1,2,3,7]; blank or 'all' -> every page. Out-of-range pages are dropped."""
-    spec = (spec or "").strip().lower()
-    if spec in ("", "all"):
+def stream_generate(client, model: str, contents, system: str | None = None,
+                    temperature: float = 0.2) -> Iterator[str]:
+    cfg = types.GenerateContentConfig(system_instruction=system, temperature=temperature)
+    for chunk in client.models.generate_content_stream(model=model, contents=contents, config=cfg):
+        if getattr(chunk, "text", None):
+            yield chunk.text
+
+
+def embed_texts(client, model: str, texts: list[str], task: str, batch: int = 50) -> np.ndarray:
+    """Returns an (n, dim) array of L2-normalised embeddings."""
+    vecs: list[list[float]] = []
+    for i in range(0, len(texts), batch):
+        part = texts[i:i + batch]
+        res = _retry(lambda: client.models.embed_content(
+            model=model, contents=part, config=types.EmbedContentConfig(task_type=task)))
+        vecs += [e.values for e in res.embeddings]
+    arr = np.asarray(vecs, dtype="float32")
+    return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-9)
+
+
+def ocr_page(client, model: str, page: fitz.Page) -> str:
+    png = page.get_pixmap(dpi=150).tobytes("png")
+    return generate(
+        client, model,
+        [types.Part.from_bytes(data=png, mime_type="image/png"),
+         "Transcribe all text on this page exactly as written, in reading order. "
+         "Output plain text only, no commentary."],
+        temperature=0.0,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# PDF text + chunking + retrieval
+# --------------------------------------------------------------------------- #
+def extract_pages(data: bytes, client=None, model: str | None = None,
+                  ocr: bool = False, progress: Callable | None = None) -> tuple[list[tuple[int, str]], int]:
+    """Returns ([(page_no, text)], number_of_pages_that_needed_OCR)."""
+    doc = fitz.open(stream=data, filetype="pdf")
+    pages, ocr_count = [], 0
+    for i, page in enumerate(doc, start=1):
+        text = page.get_text().strip()
+        if len(text) < 20 and ocr and client is not None:
+            text = ocr_page(client, model, page).strip()
+            ocr_count += 1
+        pages.append((i, text))
+        if progress:
+            progress(i / len(doc))
+    return pages, ocr_count
+
+
+def chunk_pages(pages: list[tuple[int, str]], source: str, size: int = 1200,
+                overlap: int = 200) -> list[dict]:
+    chunks = []
+    for page_no, text in pages:
+        text = re.sub(r"[ \t]+", " ", text)
+        i = 0
+        while i < len(text):
+            piece = text[i:i + size].strip()
+            if len(piece) >= 30:
+                chunks.append({"source": source, "page": page_no, "text": piece})
+            i += size - overlap
+    return chunks
+
+
+def retrieve(query_vec: np.ndarray, vecs: np.ndarray, k: int) -> list[int]:
+    scores = vecs @ query_vec
+    return list(np.argsort(-scores)[:k])
+
+
+def standalone_question(client, model: str, q: str, history: list[dict]) -> str:
+    """Rewrites a follow-up so it can be searched on its own. Falls back to the original question."""
+    if not history:
+        return q
+    hist = "\n".join(f"{m['role']}: {m['content']}" for m in history[-6:])
+    try:
+        out = generate(client, model,
+                       "Rewrite the last question so it makes sense on its own. Keep its language. "
+                       f"Return only the question.\n\n{hist}\n\nLast question: {q}")
+    except Exception:  # noqa: BLE001  - a failed rewrite must not block the answer
+        return q
+    return out.strip() or q
+
+
+def hybrid_retrieve(query: str, query_vec: np.ndarray, vecs: np.ndarray, chunks: list[dict], k: int) -> list[int]:
+    """Embedding search and BM25 keyword search, merged with Reciprocal Rank Fusion."""
+    if not chunks:
+        return []
+    docs = [re.findall(r"\w+", c["text"].lower()) for c in chunks]
+    lengths = np.array([len(d) for d in docs], dtype=float)
+    norm = 1.5 * (0.25 + 0.75 * lengths / (lengths.mean() or 1))
+    bm25 = np.zeros(len(docs))
+    for term in set(re.findall(r"\w+", query.lower())):
+        tf = np.array([d.count(term) for d in docs], dtype=float)
+        df = (tf > 0).sum()
+        bm25 += np.log(1 + (len(docs) - df + 0.5) / (df + 0.5)) * tf * 2.5 / (tf + norm)
+
+    score = np.zeros(len(docs))
+    for rank, i in enumerate(np.argsort(-(vecs @ query_vec), kind="stable")):
+        score[i] += 1 / (60 + rank)
+    for rank, i in enumerate(np.argsort(-bm25, kind="stable")):
+        if bm25[i] > 0:
+            score[i] += 1 / (60 + rank)
+    return [int(i) for i in np.argsort(-score, kind="stable")[:k]]
+
+
+CHAT_SYSTEM = (
+    "You answer questions about the user's PDF documents using ONLY the numbered context "
+    "excerpts provided. Cite the source after each claim like [file.pdf p.3]. If the answer "
+    "is not in the excerpts, say you could not find it in the document - do not guess. "
+    "Reply in the language of the question."
+)
+
+
+def build_chat_prompt(question: str, excerpts: list[dict], history: list[dict]) -> str:
+    ctx = "\n\n".join(
+        f"[{i}] ({c['source']} p.{c['page']})\n{c['text']}" for i, c in enumerate(excerpts, 1))
+    hist = "\n".join(f"{m['role'].title()}: {m['content']}" for m in history[-6:])
+    return (f"Context excerpts:\n{ctx}\n\n"
+            f"{'Conversation so far:' + chr(10) + hist + chr(10) + chr(10) if hist else ''}"
+            f"Question: {question}")
+
+
+# --------------------------------------------------------------------------- #
+# Summarise / translate
+# --------------------------------------------------------------------------- #
+SUMMARY_STYLES = {
+    "Short paragraph": "one concise paragraph (under 150 words)",
+    "Bullet points": "8-12 clear bullet points covering the key ideas, facts and figures",
+    "Executive summary": "an executive summary: purpose, key findings, conclusions, recommended actions",
+    "Detailed with sections": "a detailed structured summary using markdown headings per major section",
+}
+
+
+def _blocks(pages: list[tuple[int, str]], max_chars: int) -> list[str]:
+    blocks, cur, size = [], [], 0
+    for n, t in pages:
+        if not t:
+            continue
+        piece = f"[Page {n}]\n{t}"
+        if cur and size + len(piece) > max_chars:
+            blocks.append("\n\n".join(cur))
+            cur, size = [], 0
+        cur.append(piece)
+        size += len(piece)
+    if cur:
+        blocks.append("\n\n".join(cur))
+    return blocks
+
+
+def summarise(client, model: str, pages, style: str, out_lang: str,
+              progress: Callable | None = None) -> str:
+    blocks = _blocks(pages, 80_000)
+    if not blocks:
+        raise ValueError("No text found in this PDF.")
+    want = SUMMARY_STYLES[style]
+    final_rules = (f"Write {want}. Output language: {out_lang}. Use markdown. "
+                   "Be faithful to the document; do not invent facts.")
+    if len(blocks) == 1:
+        return generate(client, model, f"{final_rules}\n\nDOCUMENT:\n{blocks[0]}")
+    partials = []
+    for i, b in enumerate(blocks, 1):
+        partials.append(generate(client, model,
+                                 "Summarise this section of a longer document, keeping key facts, "
+                                 f"figures and names.\n\n{b}"))
+        if progress:
+            progress(i / (len(blocks) + 1))
+    combined = "\n\n".join(f"Section {i}:\n{p}" for i, p in enumerate(partials, 1))
+    return generate(client, model, f"{final_rules}\n\nSECTION SUMMARIES:\n{combined}")
+
+
+def translate(client, model: str, pages, target: str, progress: Callable | None = None) -> str:
+    blocks = _blocks(pages, 6000)
+    if not blocks:
+        raise ValueError("No text found in this PDF.")
+    out = []
+    for i, b in enumerate(blocks, 1):
+        out.append(generate(
+            client, model,
+            f"Translate the following text into {target}. Preserve headings, lists, numbers and "
+            "paragraph structure using markdown. Remove the '[Page N]' markers. Output only the "
+            f"translation, no commentary.\n\n{b}", temperature=0.1))
+        if progress:
+            progress(i / len(blocks))
+    return "\n\n".join(out)
+
+
+def markdown_to_docx(md: str, rtl: bool = False, title: str | None = None) -> bytes:
+    from docx import Document
+    from docx.oxml import OxmlElement
+
+    doc = Document()
+    if title:
+        doc.add_heading(title, 0)
+
+    def mark_rtl(par):
+        if not rtl:
+            return
+        par._p.get_or_add_pPr().append(OxmlElement("w:bidi"))
+        for r in par.runs:
+            r._r.get_or_add_rPr().append(OxmlElement("w:rtl"))
+
+    def add_runs(par, text):
+        for part in re.split(r"(\*\*[^*]+\*\*)", text):
+            if part.startswith("**") and part.endswith("**") and len(part) > 4:
+                par.add_run(part[2:-2]).bold = True
+            elif part:
+                par.add_run(part)
+        mark_rtl(par)
+
+    for line in md.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if m := re.match(r"^(#{1,4})\s+(.*)", s):
+            par = doc.add_heading(m.group(2).replace("**", ""), min(len(m.group(1)), 4))
+            mark_rtl(par)
+        elif m := re.match(r"^[-*•]\s+(.*)", s):
+            add_runs(doc.add_paragraph(style="List Bullet"), m.group(1))
+        elif m := re.match(r"^\d+[.)]\s+(.*)", s):
+            add_runs(doc.add_paragraph(style="List Number"), m.group(1))
+        else:
+            add_runs(doc.add_paragraph(), s)
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+# Smart table extraction
+# --------------------------------------------------------------------------- #
+TABLE_PROMPT = (
+    "Extract EVERY table visible on this page. Return JSON only, in exactly this shape:\n"
+    '{"tables": [{"title": "short title or empty", "headers": ["col1", "col2"], '
+    '"rows": [["cell", "cell"], ["cell", "cell"]]}]}\n'
+    "Rules: keep the original cell text and number formatting, keep rows aligned with the "
+    "headers, use empty strings for blank cells, merge multi-line cells into one line. "
+    'If the page has no table return {"tables": []}.'
+)
+
+
+def parse_json(txt: str):
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt.strip(), flags=re.M).strip()
+    return json.loads(txt)
+
+
+def rows_to_df(headers: list, rows: list) -> pd.DataFrame | None:
+    rows = [[("" if c is None else str(c)).strip() for c in r] for r in rows]
+    width = max([len(headers)] + [len(r) for r in rows]) if (headers or rows) else 0
+    if not rows or width == 0:
+        return None
+    headers = [str(h).strip() for h in headers] + [""] * (width - len(headers))
+    seen: dict[str, int] = {}
+    cols = []
+    for i, h in enumerate(headers):  # unique, non-empty column names
+        h = h or f"Col {i + 1}"
+        seen[h] = seen.get(h, 0) + 1
+        cols.append(h if seen[h] == 1 else f"{h} ({seen[h]})")
+    body = [r + [""] * (width - len(r)) for r in rows]
+    df = pd.DataFrame(body, columns=cols)
+    for c in df.columns:  # numbers become real numbers when every non-empty cell parses
+        try:
+            nonempty = df[c] != ""
+            conv = pd.to_numeric(df.loc[nonempty, c].str.replace(",", ""))
+            df[c] = df[c].astype(object)
+            df.loc[nonempty, c] = conv
+        except (ValueError, AttributeError):
+            pass
+    return df
+
+
+def ai_page_tables(client, model: str, page: fitz.Page) -> list[tuple[str, pd.DataFrame]]:
+    png = page.get_pixmap(dpi=170).tobytes("png")
+    raw = generate(client, model,
+                   [types.Part.from_bytes(data=png, mime_type="image/png"), TABLE_PROMPT],
+                   temperature=0.0, json_out=True)
+    data = parse_json(raw)
+    items = data.get("tables", []) if isinstance(data, dict) else data
+    out = []
+    for t in items:
+        df = rows_to_df(t.get("headers", []), t.get("rows", []))
+        if df is not None:
+            out.append((t.get("title") or "", df))
+    return out
+
+
+def plumber_page_tables(pl_page) -> list[pd.DataFrame]:
+    out = []
+    for t in pl_page.extract_tables():
+        rows = [[(c or "").strip() for c in r] for r in t if any(c for c in r)]
+        if len(rows) >= 2:
+            df = rows_to_df(rows[0], rows[1:])
+            if df is not None:
+                out.append(df)
+    return out
+
+
+def parse_page_range(spec: str, n: int) -> list[int]:
+    spec = spec.strip()
+    if not spec:
         return list(range(1, n + 1))
     pages: set[int] = set()
     for part in spec.split(","):
@@ -42,713 +378,334 @@ def parse_pages(spec: str, n: int) -> list[int]:
     return sorted(p for p in pages if 1 <= p <= n)
 
 
-def page_count(data: bytes) -> int:
-    return len(_open(data))
-
-
-# --------------------------------------------------------------------------- #
-# Rendering
-# --------------------------------------------------------------------------- #
-def render_page(data: bytes, page_no: int, dpi: int = 70) -> bytes:
-    return _open(data)[page_no - 1].get_pixmap(dpi=dpi, alpha=False).tobytes("png")
-
-
-def thumbnails(data: bytes, dpi: int = 40, limit: int = 120) -> list[bytes]:
-    doc = _open(data)
-    return [doc[i].get_pixmap(dpi=dpi, alpha=False).tobytes("png") for i in range(min(len(doc), limit))]
-
-
-# --------------------------------------------------------------------------- #
-# Metadata
-# --------------------------------------------------------------------------- #
-EDITABLE_META = ["title", "author", "subject", "keywords", "creator", "producer"]
-
-
-def get_metadata(data: bytes) -> dict:
-    doc = _open(data)
-    md = dict(doc.metadata or {})
-    md["pages"] = len(doc)
-    md["encrypted"] = bool(doc.is_encrypted)
-    return md
-
-
-def set_metadata(data: bytes, values: dict, clear_all: bool = False) -> bytes:
-    doc = _open(data)
-    if clear_all:
-        doc.set_metadata({})
-        try:
-            doc.del_xml_metadata()
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        md = dict(doc.metadata or {})
-        md.update({k: values.get(k, "") for k in EDITABLE_META})
-        doc.set_metadata(md)
-    return _save(doc)
-
-
-# --------------------------------------------------------------------------- #
-# Text search helper
-# --------------------------------------------------------------------------- #
-def search(page: fitz.Page, term: str, case: bool = False) -> list[fitz.Rect]:
-    rects = page.search_for(term)
-    if case:
-        rects = [r for r in rects if term in page.get_textbox(r)]
-    return rects
-
-
-# --------------------------------------------------------------------------- #
-# Redaction
-# --------------------------------------------------------------------------- #
-def _luhn(s: str) -> bool:
-    d = [int(c) for c in re.sub(r"\D", "", s)]
-    if not 13 <= len(d) <= 19:
-        return False
-    total = 0
-    for i, x in enumerate(reversed(d)):
-        if i % 2:
-            x = x * 2 - 9 if x * 2 > 9 else x * 2
-        total += x
-    return total % 10 == 0
-
-
-def _digits(lo: int, hi: int) -> Callable[[str], bool]:
-    return lambda s: lo <= len(re.sub(r"\D", "", s)) <= hi
-
-
-# name -> (regex, validator)
-PRESETS: dict[str, tuple[str, Callable[[str], bool] | None]] = {
-    "Email addresses": (r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", None),
-    "Card numbers": (r"\b(?:\d[ -]?){13,19}\b", _luhn),
-    "Pakistani CNIC": (r"\b\d{5}-\d{7}-\d\b", None),
-    "US SSN": (r"\b\d{3}-\d{2}-\d{4}\b", None),
-    "IBAN": (r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b", None),
-    "Phone numbers": (r"(?<![\w])\+?\d[ \d().-]{7,}\d", _digits(9, 15)),  # last: broadest
-}
-
-
-def _add(found: list[dict], seen: set, page_no: int, rect: fitz.Rect, text: str, source: str):
-    key = (page_no, round(rect.x0), round(rect.y0), round(rect.x1), round(rect.y1))
-    if key not in seen:
-        seen.add(key)
-        found.append({"page": page_no, "rect": fitz.Rect(rect), "text": text.strip(), "source": source})
-
-
-def text_layer_missing(data: bytes) -> list[int]:
-    return [i for i, p in enumerate(_open(data), 1) if len(p.get_text().strip()) < 20]
-
-
-def find_matches(data: bytes, terms: list[str] | None = None, regex: bool = False,
-                 case: bool = False, presets: list[str] | None = None,
-                 ai_items: dict[int, list[str]] | None = None) -> list[dict]:
-    """Locate everything to redact. ai_items = {page_no: [exact strings]} from an LLM."""
-    doc = _open(data)
-    found: list[dict] = []
-    seen: set = set()
-    for pno, page in enumerate(doc, start=1):
-        text = page.get_text()
-        for term in terms or []:
-            term = term.strip()
-            if not term:
-                continue
-            if regex:
-                flags = 0 if case else re.IGNORECASE
-                try:
-                    hits = {m.group(0) for m in re.finditer(term, text, flags) if m.group(0).strip()}
-                except re.error as e:
-                    raise ValueError(f"Invalid regular expression '{term}': {e}") from e
-            else:
-                hits = {term}
-            for h in hits:
-                for r in search(page, h, case):
-                    _add(found, seen, pno, r, h, f"Term: {term}" if regex else "Term")
-        for name in presets or []:
-            pattern, validator = PRESETS[name]
-            for m in re.finditer(pattern, text):
-                s = m.group(0).strip()
-                if validator and not validator(s):
-                    continue
-                for r in page.search_for(s):
-                    _add(found, seen, pno, r, s, name)
-        for s in (ai_items or {}).get(pno, []):
-            rects = page.search_for(s) or [r for line in s.splitlines() if line.strip()
-                                           for r in page.search_for(line.strip())]
-            for r in rects:
-                _add(found, seen, pno, r, s, "AI")
-    return found
-
-
-def apply_redactions(data: bytes, items: list[dict], scrub: bool = True, pad: float = 1.0) -> bytes:
-    """Permanently remove the text/pixels under each item's rect and paint it black."""
-    doc = _open(data)
-    by_page: dict[int, list[fitz.Rect]] = {}
-    for it in items:
-        by_page.setdefault(it["page"], []).append(it["rect"])
-    for pno, rects in by_page.items():
-        page = doc[pno - 1]
-        for r in rects:
-            page.add_redact_annot(fitz.Rect(r.x0 - pad, r.y0 - pad, r.x1 + pad, r.y1 + pad), fill=(0, 0, 0))
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
-    if scrub:
-        try:
-            doc.scrub(metadata=True, xml_metadata=True, thumbnails=True, remove_links=False,
-                      hidden_text=False)
-        except Exception:  # noqa: BLE001
-            doc.set_metadata({})
-    return doc.tobytes(garbage=4, deflate=True, clean=True)
-
-
-def remaining(data: bytes, texts: list[str]) -> int:
-    """How many of the redacted strings can still be found in the text layer (should be 0)."""
-    doc = _open(data)
-    full = "\n".join(p.get_text() for p in doc)
-    return sum(1 for t in set(texts) if t and t in full)
-
-
-def preview_boxes(data: bytes, page_no: int, rects: list[fitz.Rect], dpi: int = 80) -> bytes:
-    doc = _open(data)
-    page = doc[page_no - 1]
-    for r in rects:
-        page.draw_rect(r, color=(0.85, 0, 0), fill=(0.85, 0, 0), fill_opacity=0.35, width=1)
-    return page.get_pixmap(dpi=dpi, alpha=False).tobytes("png")
-
-
-# --------------------------------------------------------------------------- #
-# Page operations
-# --------------------------------------------------------------------------- #
-def delete_pages(data: bytes, pages: list[int]) -> bytes:
-    doc = _open(data)
-    if len(set(pages)) >= len(doc):
-        raise ValueError("You can't delete every page.")
-    doc.delete_pages(sorted({p - 1 for p in pages}))
-    return _save(doc)
-
-
-def keep_pages(data: bytes, pages: list[int]) -> bytes:
-    doc = _open(data)
-    doc.select([p - 1 for p in sorted(set(pages))])
-    return _save(doc)
-
-
-def reorder_pages(data: bytes, order: list[int]) -> bytes:
-    doc = _open(data)
-    doc.select([p - 1 for p in order])
-    return _save(doc)
-
-
-def rotate_pages(data: bytes, pages: list[int], angle: int) -> bytes:
-    doc = _open(data)
-    for p in pages:
-        doc[p - 1].set_rotation((doc[p - 1].rotation + angle) % 360)
-    return _save(doc)
-
-
-def insert_blank(data: bytes, after: int) -> bytes:
-    doc = _open(data)
-    ref = doc[max(after - 1, 0)]
-    doc.new_page(pno=after, width=ref.rect.width, height=ref.rect.height)
-    return _save(doc)
-
-
-def append_pdfs(data: bytes, others: list[bytes]) -> bytes:
-    doc = _open(data)
-    for o in others:
-        doc.insert_pdf(_open(o))
-    return _save(doc)
-
-
-# --------------------------------------------------------------------------- #
-# Adding content
-# --------------------------------------------------------------------------- #
-FONTS = {"Helvetica": "helv", "Helvetica Bold": "hebo", "Times": "tiro", "Times Bold": "tibo",
-         "Courier": "cour", "Courier Bold": "cobo"}
-
-
-def add_text(data: bytes, pages: list[int], text: str, x_pct: float, y_pct: float, width_pct: float,
-             size: float, color: str, font: str, align: int = 0) -> bytes:
-    doc = _open(data)
-    for p in pages:
-        page = doc[p - 1]
-        w, h = page.rect.width, page.rect.height
-        x0, y0 = w * x_pct / 100, h * y_pct / 100
-        rect = fitz.Rect(x0, y0, min(w, x0 + w * width_pct / 100), h - 10)
-        page.insert_textbox(rect, text, fontsize=size, fontname=FONTS[font],
-                            color=hex_to_rgb(color), align=align)
-    return _save(doc)
-
-
-def add_image(data: bytes, pages: list[int], image: bytes, x_pct: float, y_pct: float,
-              width_pct: float) -> bytes:
-    iw, ih = Image.open(io.BytesIO(image)).size
-    doc = _open(data)
-    for p in pages:
-        page = doc[p - 1]
-        w, h = page.rect.width, page.rect.height
-        bw = w * width_pct / 100
-        x0, y0 = w * x_pct / 100, h * y_pct / 100
-        page.insert_image(fitz.Rect(x0, y0, min(w, x0 + bw), min(h, y0 + bw * ih / iw)), stream=image)
-    return _save(doc)
-
-
-def add_watermark(data: bytes, pages: list[int], text: str, size: float, color: str,
-                  opacity: float, angle: float, font: str = "Helvetica Bold") -> bytes:
-    doc = _open(data)
-    fn = FONTS[font]
-    for p in pages:
-        page = doc[p - 1]
-        c = fitz.Point(page.rect.width / 2, page.rect.height / 2)
-        tw = fitz.get_text_length(text, fontname=fn, fontsize=size)
-        start = fitz.Point(c.x - tw / 2, c.y + size / 3)
-        page.insert_text(start, text, fontsize=size, fontname=fn, color=hex_to_rgb(color),
-                         fill_opacity=opacity, morph=(c, fitz.Matrix(angle)), overlay=True)
-    return _save(doc)
-
-
-def add_page_numbers(data: bytes, pages: list[int], fmt: str, position: str, size: float,
-                     start: int = 1, color: str = "#444444") -> bytes:
-    doc = _open(data)
-    total = len(doc)
-    for p in pages:
-        page = doc[p - 1]
-        label = fmt.replace("{n}", str(p - pages[0] + start)).replace("{total}", str(total))
-        tw = fitz.get_text_length(label, fontname="helv", fontsize=size)
-        w, h = page.rect.width, page.rect.height
-        x = {"left": 36, "center": (w - tw) / 2, "right": w - 36 - tw}[position.split("-")[1]]
-        y = h - 24 if position.startswith("bottom") else 36
-        page.insert_text(fitz.Point(x, y), label, fontsize=size, fontname="helv", color=hex_to_rgb(color))
-    return _save(doc)
-
-
-# --------------------------------------------------------------------------- #
-# Editing existing text / annotating
-# --------------------------------------------------------------------------- #
-def _span_style(page: fitz.Page, rect: fitz.Rect) -> tuple[float, tuple, int, str]:
-    """(size, rgb, pdf flags, font name) of the text under `rect`."""
-    for block in page.get_text("dict")["blocks"]:
-        for line in block.get("lines", []):
-            for sp in line["spans"]:
-                if fitz.Rect(sp["bbox"]).intersects(rect) and sp["text"].strip():
-                    c = sp["color"]
-                    rgb = (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
-                    return sp["size"], rgb, int(sp["flags"]), sp.get("font", "")
-    return 11.0, (0, 0, 0), 0, ""
-
-
-def _bg_color(page: fitz.Page, rect: fitz.Rect) -> tuple[float, float, float]:
-    """Page colour just outside `rect` (median of the four corners), so the patch blends in."""
-    try:
-        m = 1.5
-        clip = fitz.Rect(rect.x0 - m, rect.y0 - m, rect.x1 + m, rect.y1 + m) & page.rect
-        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=clip, alpha=False)
-        pts = [(0, 0), (pix.width - 1, 0), (0, pix.height - 1), (pix.width - 1, pix.height - 1)]
-        px = [pix.pixel(x, y) for x, y in pts]
-        med = lambda i: sorted(p[i] for p in px)[1] / 255  # noqa: E731
-        return (med(0), med(1), med(2))
-    except Exception:  # noqa: BLE001
-        return (1, 1, 1)
-
-
-class _Fonts:
-    """Hands out (alias, fitz.Font) for the bundled Unicode fonts. Fonts are measured first and registered on the
-    page with `register()` - call that after any redaction, because applying redactions rewrites the page."""
-
-    def __init__(self, page: fitz.Page):
-        self.page, self.paths, self.cache, self.done = page, {}, {}, set()
-
-    def get(self, flags: int, name: str = ""):
-        alias, path = _pick_font(flags, name)
-        if path is None:
-            return alias, None
-        if alias not in self.cache:
-            self.cache[alias] = fitz.Font(fontfile=str(path))
-            self.paths[alias] = str(path)
-        return alias, self.cache[alias]
-
-    def register(self) -> None:
-        for alias, path in self.paths.items():
-            if alias not in self.done:
-                self.page.insert_font(fontname=alias, fontfile=path)
-                self.done.add(alias)
-
-
-def _page_lines(page: fitz.Page) -> list[dict]:
-    """Every text line with its characters (box, baseline origin and span style)."""
-    out = []
-    for b in page.get_text("rawdict")["blocks"]:
-        for ln in b.get("lines", []):
-            chars = []
-            for sp in ln["spans"]:
-                c = sp["color"]
-                rgb = (((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255)
-                for ch in sp["chars"]:
-                    chars.append({"c": ch["c"], "bbox": fitz.Rect(ch["bbox"]), "origin": ch["origin"], "rgb": rgb,
-                                  "flags": int(sp["flags"]), "font": sp.get("font", ""), "size": sp["size"], "span": id(sp)})
-            if chars:
-                out.append({"bbox": fitz.Rect(ln["bbox"]), "chars": chars})
-    return out
-
-
-def _replace_rects(page: fitz.Page, rects: list[fitz.Rect], repl: str) -> int:
-    """Replace text matches with `repl`, in the same size, colour and a similar font.
-
-    A PDF text run cannot be cut in the middle without the rest of the run sliding left, so for each line with a
-    match the line is cut at the first match and everything after it is re-typed word by word. Words keep their
-    own style and move by exactly the width difference, like a real text editor. The patch uses the page colour."""
-    lines = _page_lines(page)
-    fonts = _Fonts(page)
-    by_line: dict[int, list[fitz.Rect]] = {}
-    loose: list[fitz.Rect] = []
-    for r in rects:
-        cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
-        hit = next((i for i, l in enumerate(lines) if l["bbox"].x0 - 1 <= cx <= l["bbox"].x1 + 1
-                    and l["bbox"].y0 - 1 <= cy <= l["bbox"].y1 + 1), None)
-        (by_line.setdefault(hit, []) if hit is not None else loose).append(r)
-
-    plan: list[tuple[float, float, str, str, float, tuple]] = []     # x, baseline y, text, font alias, size, rgb
-    cuts: list[tuple[fitz.Rect, tuple]] = []
-
-    def measure(text, flags, name, size):
-        fn, font = fonts.get(flags, name)
-        t, _ = _clean(text, font)
-        w = font.text_length(t, fontsize=size) if font else fitz.get_text_length(t, fontname=fn, fontsize=size)
-        return fn, t, w
-
-    for li, rs in by_line.items():
-        ln = lines[li]
-        ch = ln["chars"]
-        ranges = []
-        for r in sorted(rs, key=lambda q: q.x0):
-            idx = [i for i, c in enumerate(ch) if r.x0 - 0.5 <= (c["bbox"].x0 + c["bbox"].x1) / 2 <= r.x1 + 0.5]
-            if idx:
-                ranges.append((idx[0], idx[-1] + 1))
-        if not ranges:
-            continue
-        first, last = ranges[0][0], ch[-1]
-        cut = fitz.Rect(ch[first]["bbox"].x0 + 0.9, ln["bbox"].y0 + 0.4, last["bbox"].x1 - 0.9, ln["bbox"].y1 - 0.4)
-        bg_rect = fitz.Rect(ch[first]["bbox"].x0, ln["bbox"].y0, last["bbox"].x1, ln["bbox"].y1)
-        cuts.append((cut, _bg_color(page, bg_rect)))
-        limit = page.rect.x1 - 12
-
-        def build(scale: float):
-            res, delta, prev = [], 0.0, first
-            def words(seq, shift):
-                cur = None
-                for c in seq + [None]:
-                    if c is None or c["c"].isspace() or (cur and c["span"] != cur["span"]):
-                        if cur:
-                            res.append((cur["x"] + shift, cur["y"], cur["t"], cur["flags"], cur["font"], cur["size"], cur["rgb"]))
-                            cur = None
-                        if c is None or c["c"].isspace():
-                            continue
-                    if cur is None:
-                        cur = {"x": c["origin"][0], "y": c["origin"][1], "t": "", "span": c["span"], "flags": c["flags"],
-                               "font": c["font"], "size": c["size"], "rgb": c["rgb"]}
-                    cur["t"] += c["c"]
-            for a, b in ranges:
-                words(ch[prev:a], delta)
-                st = ch[a]
-                size = st["size"] * scale
-                _, _, w_new = measure(repl, st["flags"], st["font"], size)
-                res.append((st["origin"][0] + delta, st["origin"][1], repl, st["flags"], st["font"], size, st["rgb"]))
-                delta += w_new - (ch[b - 1]["bbox"].x1 - ch[a]["bbox"].x0)
-                prev = b
-            words(ch[prev:], delta)
-            end = max((x + measure(t, f, n, sz)[2] for x, _, t, f, n, sz, _ in res), default=0)
-            return res, end
-
-        scale = 1.0
-        res, end = build(scale)
-        while end > limit and scale > 0.6:
-            scale -= 0.1
-            res, end = build(scale)
-        for x, y, t, flags, name, size, rgb in res:
-            fn, text, _ = measure(t, flags, name, size)
-            plan.append((x, y, text, fn, size, rgb))
-
-    for r in loose:        # no line found (e.g. odd layouts): simple patch + text at the match
-        size, rgb, flags, name = _span_style(page, r)
-        fn, text, w = measure(repl, flags, name, size)
-        if w > r.width:
-            size = max(size * r.width / w, size * 0.5)
-            fn, text, w = measure(repl, flags, name, size)
-        cuts.append((fitz.Rect(r.x0 + 0.9, r.y0 + 0.4, max(r.x1, r.x0 + w) - 0.9, r.y1 - 0.4), _bg_color(page, r)))
-        plan.append((r.x0, r.y1 - (r.height - size) / 2 - size * 0.2, text, fn, size, rgb))
-
-    for rect, bg in cuts:
-        page.add_redact_annot(rect, fill=bg)
-    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=0)
-    fonts.register()
-    for x, y, text, fn, size, rgb in plan:
-        page.insert_text((x, y), text, fontname=fn, fontsize=size, color=rgb)
-    return len(rects)
-
-
-def replace_text(data: bytes, find: str, repl: str, pages: list[int], case: bool = False) -> tuple[bytes, int]:
-    """Cover each match with a patch in the page colour and write the replacement in a similar style."""
-    doc = _open(data)
-    count = 0
-    for p in pages:
-        page = doc[p - 1]
-        rects = search(page, find, case)
-        if rects:
-            count += _replace_rects(page, rects, repl)
-    return _save(doc), count
-
-
-def find_all(data: bytes, term: str, pages: list[int], case: bool = False) -> list[dict]:
-    """Every match with its page, box and the line of text it sits in (for the preview list)."""
-    doc = _open(data)
-    out: list[dict] = []
-    if not term:
-        return out
-    for p in pages:
-        page = doc[p - 1]
-        for r in search(page, term, case):
-            line = page.get_textbox(fitz.Rect(page.rect.x0, r.y0 + 1, page.rect.x1, r.y1 - 1)).replace("\n", " ").strip()
-            out.append({"page": p, "rect": tuple(round(v, 2) for v in r), "context": " ".join(line.split())[:140]})
-    return out
-
-
-def replace_matches(data: bytes, matches: list[dict], repl: str) -> tuple[bytes, int]:
-    """Replace only the given matches (as returned by find_all)."""
-    doc = _open(data)
-    by_page: dict[int, list[fitz.Rect]] = {}
-    for m in matches:
-        by_page.setdefault(m["page"], []).append(fitz.Rect(*m["rect"]))
-    count = 0
-    for p, rects in by_page.items():
-        count += _replace_rects(doc[p - 1], rects, repl)
-    return _save(doc), count
-
-
-def count_matches(data: bytes, term: str, pages: list[int], case: bool = False) -> int:
-    doc = _open(data)
-    return sum(len(search(doc[p - 1], term, case)) for p in pages) if term else 0
-
-
-def highlight(data: bytes, term: str, pages: list[int], kind: str, color: str,
-              case: bool = False) -> tuple[bytes, int]:
-    doc = _open(data)
-    count = 0
-    for p in pages:
-        page = doc[p - 1]
-        quads = page.search_for(term, quads=True)
-        for q in quads:
-            if case and term not in page.get_textbox(q.rect):
-                continue
-            ann = {"Highlight": page.add_highlight_annot, "Underline": page.add_underline_annot,
-                   "Strikeout": page.add_strikeout_annot}[kind](q)
-            ann.set_colors(stroke=hex_to_rgb(color))
-            ann.update()
-            count += 1
-    return _save(doc), count
-
-
-# --------------------------------------------------------------------------- #
-# Visual editor support: page model for the browser + applying the edits made there
-# --------------------------------------------------------------------------- #
-_BASE14 = {  # family -> (regular, bold, italic, bold-italic)
-    "he": ("helv", "hebo", "heit", "hebi"),
-    "ti": ("tiro", "tibo", "tiit", "tibi"),
-    "co": ("cour", "cobo", "coit", "cobi"),
-}
-
-
-def _style(flags: int, name: str = "") -> tuple[str, bool, bool]:
-    n = name.lower()
-    bold = bool(flags & 16) or "bold" in n
-    ital = bool(flags & 2) or "italic" in n or "oblique" in n
-    if flags & 8 or "courier" in n or "mono" in n:
-        fam = "co"
-    elif flags & 4 or "times" in n or ("serif" in n and "sans" not in n):
-        fam = "ti"
-    else:
-        fam = "he"
-    return fam, bold, ital
-
-
-def _base14(flags: int, name: str = "") -> str:
-    fam, bold, ital = _style(flags, name)
-    return _BASE14[fam][(1 if bold else 0) + (2 if ital else 0)]
-
-
-# Bundled Unicode fonts (Liberation: metric-compatible with Helvetica/Times/Courier). The built-in PDF fonts
-# only cover Latin-1, so dashes, bullets, curly quotes etc. vanished or turned into "?" after an edit.
-_FONT_DIR = Path(__file__).parent / "fonts"
-_LIB = {"he": "LiberationSans", "ti": "LiberationSerif", "co": "LiberationMono"}
-_STYLE_NAME = {(False, False): "Regular", (True, False): "Bold", (False, True): "Italic", (True, True): "BoldItalic"}
-
-_CHAR_FIX = {ord(c): "-" for c in "\u00ad\u2010\u2011\u2012\u2043\ufe63\uff0d"}          # hyphen look-alikes
-_CHAR_FIX.update({ord(c): " " for c in "\u00a0\u2007\u2009\u202f\u2002\u2003"})            # odd spaces
-_CHAR_FIX.update({ord(c): None for c in "\u200b\u200c\u200d\u2060\ufeff"})                  # zero-width
-_ASCII_FALLBACK = {0x2013: "-", 0x2014: "-", 0x2212: "-", 0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"',
-                   0x2022: "*", 0x2026: "..."}                                               # only without bundled fonts
-
-
-def _pick_font(flags: int, name: str = ""):
-    """Return (pdf font name, fitz.Font or None). Falls back to the built-in font if the TTFs are missing."""
-    fam, bold, ital = _style(flags, name)
-    base = _BASE14[fam][(1 if bold else 0) + (2 if ital else 0)]
-    path = _FONT_DIR / f"{_LIB[fam]}-{_STYLE_NAME[(bold, ital)]}.ttf"
-    if path.exists():
-        return "u" + base, path
-    return base, None
-
-
-def _clean(text: str, font) -> tuple[str, bool]:
-    """Normalise look-alike characters and replace anything the font cannot draw with '?' (flagged)."""
-    text = text.translate(_CHAR_FIX)
-    if font is None:
-        text = text.translate(_ASCII_FALLBACK)
-        return _latin(text)
-    out, lossy = [], False
-    for c in text:
-        if c == "\n" or font.has_glyph(ord(c)):
-            out.append(c)
+def tables_to_xlsx(tables: list[dict], layout: str) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        if layout == "One sheet per table":
+            used: set[str] = set()
+            for t in tables:
+                name = re.sub(r"[\\/*?:\[\]]", "", t["name"])[:31] or "Table"
+                base, k = name, 2
+                while name in used:
+                    name = f"{base[:28]}_{k}"
+                    k += 1
+                used.add(name)
+                t["df"].to_excel(xw, sheet_name=name, index=False)
         else:
-            out.append("?"); lossy = True
-    return "".join(out), lossy
+            row = 0
+            for t in tables:
+                pd.DataFrame([[t["name"]]]).to_excel(
+                    xw, sheet_name="All tables", startrow=row, index=False, header=False)
+                t["df"].to_excel(xw, sheet_name="All tables", startrow=row + 1, index=False)
+                row += len(t["df"]) + 4
+        for ws in xw.book.worksheets:
+            for col in ws.columns:
+                w = max((len(str(c.value)) for c in col if c.value is not None), default=8)
+                ws.column_dimensions[col[0].column_letter].width = min(w + 2, 50)
+    return buf.getvalue()
 
 
-def page_model(data: bytes, index: int, zoom: float = 2.0) -> dict:
-    """Everything the in-browser editor needs for one page: a picture plus its text lines."""
-    import base64
+# --------------------------------------------------------------------------- #
+# Streamlit UI
+# --------------------------------------------------------------------------- #
+@st.cache_data(ttl=3600, show_spinner=False)
+def _list_models(api_key: str) -> tuple[list[str], list[str]]:
+    client = genai.Client(api_key=api_key)
+    gen, emb = set(), set()
+    for m in client.models.list():
+        name = (m.name or "").replace("models/", "")
+        actions = m.supported_actions or []
+        if "generateContent" in actions and name.startswith("gemini"):
+            gen.add(name)
+        if "embedContent" in actions:
+            emb.add(name)
+    return sorted(gen, reverse=True), sorted(emb, reverse=True)
 
-    doc = _open(data)
-    page = doc[index]
-    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    img = "data:image/jpeg;base64," + base64.b64encode(pix.tobytes("jpg", jpg_quality=88)).decode()
-    lines = []
-    for block in page.get_text("dict")["blocks"]:
-        if block.get("type") != 0:
-            continue
-        for ln in block["lines"]:
-            spans = [s for s in ln["spans"] if s["text"].strip()]
-            if not spans:
-                continue
-            main = max(spans, key=lambda s: len(s["text"]))
-            lines.append({
-                "id": len(lines),
-                "rect": [round(v, 2) for v in ln["bbox"]],
-                "origin": [round(ln["spans"][0]["origin"][0], 2), round(main["origin"][1], 2)],
-                "text": "".join(s["text"] for s in ln["spans"]).rstrip(),
-                "size": round(main["size"], 2),
-                "color": "#%06x" % main["color"],
-                "font": main["font"],
-                "flags": main["flags"],
-            })
+
+def _default_gen(models: list[str]) -> int:
+    if FALLBACK_GEN_MODEL in models:
+        return models.index(FALLBACK_GEN_MODEL)
+    bad = ("lite", "image", "tts", "live", "audio", "robotics", "computer", "embedding")
+    for i, m in enumerate(models):
+        if "flash" in m and not any(b in m for b in bad):
+            return i
+    return 0
+
+
+def _secret_key() -> str:
+    """The Gemini key lives on the server only: .streamlit/secrets.toml or an environment variable.
+    It is never typed into, shown in, or sent to the browser."""
     try:
-        from pdf_extra import page_fields
-        fields = page_fields(page)
-    except Exception:  # noqa: BLE001
-        fields = []
-    return {"img": img, "pw": page.rect.width, "ph": page.rect.height, "zoom": zoom,
-            "lines": lines, "rotation": page.rotation, "fields": fields}
+        v = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:  # no secrets file
+        v = ""
+    return str(v or os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")).strip()
 
 
-def _latin(text: str) -> tuple[str, bool]:
-    ok = "".join(c if (c == "\n" or 32 <= ord(c) <= 255) else "?" for c in text)
-    return ok, ok != text
+def key_configured() -> bool:
+    return bool(_secret_key())
 
 
-def _draw_shape(page: fitz.Page, e: dict) -> None:
-    import math
-
-    col, w = hex_to_rgb(e["color"]), float(e.get("width", 2))
-    fill = col if e.get("fill") else None
-    kind = e["kind"]
-    if kind in ("rect", "ellipse"):
-        r = fitz.Rect(*[float(v) for v in e["rect"]]).normalize()
-        (page.draw_rect if kind == "rect" else page.draw_oval)(r, color=col, fill=fill, width=w,
-                                                               fill_opacity=0.25 if fill else 1, lineJoin=1)
-        return
-    p0, p1 = fitz.Point(*[float(v) for v in e["p0"]]), fitz.Point(*[float(v) for v in e["p1"]])
-    if kind == "arrow":
-        ang = math.atan2(p1.y - p0.y, p1.x - p0.x)
-        head = max(8.0, w * 4.5)
-        a1 = fitz.Point(p1.x - head * math.cos(ang - 0.45), p1.y - head * math.sin(ang - 0.45))
-        a2 = fitz.Point(p1.x - head * math.cos(ang + 0.45), p1.y - head * math.sin(ang + 0.45))
-        base = fitz.Point((a1.x + a2.x) / 2, (a1.y + a2.y) / 2)   # stop the shaft at the head's base
-        page.draw_line(p0, base, color=col, width=w, lineCap=1)
-        page.draw_polyline([a1, p1, a2], color=col, fill=col, width=0.5, closePath=True)
-    else:
-        page.draw_line(p0, p1, color=col, width=w, lineCap=1)
+NO_KEY_HELP = ("The Gemini API key is not configured on the server. Add `GEMINI_API_KEY` to "
+               "`.streamlit/secrets.toml` (or set it as an environment variable) and restart the app.")
 
 
-def apply_edits(data: bytes, index: int, edits: list[dict]) -> tuple[bytes, list[str]]:
-    """Apply edits drawn in the visual editor to page `index`. Coordinates are PDF points, top-left origin."""
-    import base64
+def gemini_settings() -> dict | None:
+    """Builds the Gemini client from the server-side key. Returns {client, gen, emb} or None."""
+    if genai is None:
+        st.error("The `google-genai` package is missing. Run `pip install google-genai`.")
+        return None
+    key = _secret_key()
+    if not key:
+        return None
+    try:
+        gen_models, emb_models = _list_models(key)
+    except Exception as e:  # noqa: BLE001
+        st.warning(f"Couldn't list models ({str(e)[:120]}). Using defaults.")
+        gen_models, emb_models = [], []
+    gen_models = gen_models or [FALLBACK_GEN_MODEL]
+    emb_models = emb_models or [FALLBACK_EMB_MODEL]
+    with st.expander(":material/tune: Model settings"):
+        gen = st.selectbox("Model", gen_models, index=_default_gen(gen_models), key="gemini_model")
+        emb_idx = emb_models.index(FALLBACK_EMB_MODEL) if FALLBACK_EMB_MODEL in emb_models else 0
+        emb = st.selectbox("Embedding model", emb_models, index=emb_idx, key="gemini_emb_model")
+    return {"client": genai.Client(api_key=key), "gen": gen, "emb": emb}
 
-    doc = _open(data)
-    page = doc[index]
-    warnings: list[str] = []
-    rect = lambda r: fitz.Rect(*[float(v) for v in r])  # noqa: E731
 
-    removed = False
-    fields: list[dict] = []
-    for e in edits:
-        if e["type"] == "replace":
-            r = rect(e["rect"])
-            inset = r.height * 0.15  # don't clip neighbouring lines
-            r = fitz.Rect(r.x0 - 0.5, r.y0 + inset, r.x1 + 0.5, r.y1 - inset)
-            page.add_redact_annot(r, fill=hex_to_rgb(e.get("bg", "#ffffff")))
-            removed = True
-        elif e["type"] == "cover":
-            page.add_redact_annot(rect(e["rect"]), fill=hex_to_rgb(e["color"]))
-            removed = True
-    if removed:  # also deletes the covered text, so it can't be copied out of the file
+def _need_key(cfg):
+    if cfg is None:
+        st.error(NO_KEY_HELP, icon=":material/key_off:")
+        st.stop()
+
+
+def render_chat(cfg: dict):
+    st.write("Upload one or more PDFs, build the index, then ask questions. Answers cite file and page.")
+    files = st.file_uploader("PDF files", type=["pdf"], accept_multiple_files=True, key="chat_up")
+    c1, c2 = st.columns(2)
+    ocr = c1.checkbox("Use Gemini OCR for pages without text (scans)", value=True)
+    top_k = c2.slider("Passages retrieved per question", 3, 12, 6)
+    sig = (cfg["emb"], tuple((f.name, f.size) for f in files or []))
+
+    if st.button("Build index", type="primary", disabled=not files):
         try:
-            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
-        except (TypeError, AttributeError):
-            page.apply_redactions()
-
-    fonts = _Fonts(page)
-
-    def font_for(flags: int, name: str):
-        alias, font = fonts.get(flags, name)
-        fonts.register()
-        return alias, font
-
-    for e in edits:
-        kind = e["type"]
-        if kind in ("replace", "text"):
-            fn, font = font_for(int(e.get("flags", 0)), e.get("font", ""))
-            text, lossy = _clean(e["text"], font)
-            if lossy:
-                warnings.append("Some characters aren't supported by the font and became '?'.")
-            size = float(e["size"])
-            if kind == "replace":
-                x, y = float(e["origin"][0]), float(e["origin"][1])
+            chunks, ocr_total = [], 0
+            bar = st.progress(0.0, text="Reading PDFs…")
+            for fi, f in enumerate(files):
+                pages, n_ocr = extract_pages(
+                    f.getvalue(), cfg["client"], cfg["gen"], ocr,
+                    lambda p, fi=fi: bar.progress((fi + p * 0.5) / len(files), text=f"Reading {f.name}…"))
+                ocr_total += n_ocr
+                chunks += chunk_pages(pages, f.name)
+            if not chunks:
+                bar.empty()
+                st.error("No readable text found. Tick the OCR option for scanned PDFs.")
             else:
-                x, y = float(e["x"]), float(e["y"]) + size * 0.95
-            for i, line in enumerate(text.split("\n")):
-                page.insert_text((x, y + i * size * 1.2), line, fontname=fn, fontsize=size,
-                                 color=hex_to_rgb(e["color"]))
-        elif kind == "highlight":
-            page.draw_rect(rect(e["rect"]), color=None, fill=hex_to_rgb(e["color"]), fill_opacity=0.4)
-        elif kind == "image":
-            raw = base64.b64decode(e["data"].split(",", 1)[-1])
-            page.insert_image(rect(e["rect"]), stream=raw)
-        elif kind == "pen":
-            pts = [fitz.Point(float(x), float(y)) for x, y in e["pts"]]
-            col, w = hex_to_rgb(e["color"]), float(e.get("width", 2))
-            if len(pts) == 1:
-                page.draw_circle(pts[0], w / 2, color=col, fill=col)
-            elif len(pts) > 1:
-                sh = page.new_shape()
-                sh.draw_polyline(pts)
-                sh.finish(color=col, fill=None, width=w, closePath=False, lineCap=1, lineJoin=1)
-                sh.commit()
-        elif kind == "shape":
-            _draw_shape(page, e)
-        elif kind == "note":
-            ann = page.add_text_annot(fitz.Point(float(e["x"]), float(e["y"])), e.get("text", ""), icon="Note")
-            ann.set_colors(stroke=hex_to_rgb(e.get("color", "#ffd60a")))
-            ann.update()
-        elif kind == "field":
-            fields.append({"name": e["name"], "value": e["value"]})
-    if fields:
-        from pdf_extra import fill_fields
-        if fill_fields(page, fields) < len({f["name"] for f in fields}):
-            warnings.append("Some form fields couldn't be filled.")
-    return _save(doc), sorted(set(warnings))
+                bar.progress(0.6, text=f"Embedding {len(chunks)} passages…")
+                vecs = embed_texts(cfg["client"], cfg["emb"], [c["text"] for c in chunks],
+                                   "RETRIEVAL_DOCUMENT")
+                st.session_state["rag"] = {"chunks": chunks, "vecs": vecs, "sig": sig}
+                st.session_state["chat"] = []
+                bar.empty()
+                st.success(f"Indexed {len(chunks)} passages from {len(files)} file(s)"
+                           + (f" ({ocr_total} page(s) OCR'd)." if ocr_total else "."))
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Indexing failed: {e}")
+
+    rag = st.session_state.get("rag")
+    if rag and rag["sig"] != sig:
+        st.warning("The files or embedding model changed since the index was built - click **Build index** again.")
+    history = st.session_state.setdefault("chat", [])
+
+    for m in history:
+        with st.chat_message(m["role"]):
+            st.markdown(m["content"])
+            if m.get("sources"):
+                with st.expander("Sources"):
+                    for s in m["sources"]:
+                        st.caption(f"**{s['source']} · p.{s['page']}**")
+                        st.write(s["text"][:400] + ("…" if len(s["text"]) > 400 else ""))
+
+    if history and st.button("Clear chat"):
+        st.session_state["chat"] = []
+        st.rerun()
+
+    q = st.chat_input("Ask something about your PDFs…", disabled=not rag)
+    if q and rag and rag["sig"][0] != cfg["emb"]:
+        st.error("The embedding model changed - click **Build index** again.")
+    elif q and rag:
+        with st.chat_message("user"):
+            st.markdown(q)
+        try:
+            search_q = standalone_question(cfg["client"], cfg["gen"], q, history)
+            qv = embed_texts(cfg["client"], cfg["emb"], [search_q], "RETRIEVAL_QUERY")[0]
+            idx = hybrid_retrieve(search_q, qv, rag["vecs"], rag["chunks"], top_k)
+            excerpts = [rag["chunks"][i] for i in idx]
+            prompt = build_chat_prompt(q, excerpts, history)
+            with st.chat_message("assistant"):
+                answer = st.write_stream(
+                    stream_generate(cfg["client"], cfg["gen"], prompt, system=CHAT_SYSTEM))
+                with st.expander("Sources"):
+                    for s in excerpts:
+                        st.caption(f"**{s['source']} · p.{s['page']}**")
+                        st.write(s["text"][:400] + ("…" if len(s["text"]) > 400 else ""))
+            history += [{"role": "user", "content": q},
+                        {"role": "assistant", "content": answer, "sources": excerpts}]
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Couldn't get an answer: {e}")
+
+
+def render_summarize(cfg: dict, to_pdf: Callable):
+    st.write("Summarise a PDF or translate it, then export the result as Word, PDF or Markdown.")
+    f = st.file_uploader("PDF file", type=["pdf"], key="sum_up")
+    mode = st.radio("Task", ["Summarise", "Translate"], horizontal=True)
+    c1, c2 = st.columns(2)
+    if mode == "Summarise":
+        style = c1.selectbox("Style", list(SUMMARY_STYLES))
+        lang = c2.selectbox("Output language", LANGUAGES, index=0)
+    else:
+        lang = c1.selectbox("Translate into", LANGUAGES, index=1)
+        style = None
+    ocr = st.checkbox("Use Gemini OCR for pages without text (scans)", value=True)
+
+    if st.button("Run", type="primary", disabled=not f):
+        try:
+            bar = st.progress(0.0, text="Reading PDF…")
+            pages, n_ocr = extract_pages(f.getvalue(), cfg["client"], cfg["gen"], ocr,
+                                         lambda p: bar.progress(p * 0.2, text="Reading PDF…"))
+            cb = lambda p: bar.progress(0.2 + 0.8 * p, text="Working with Gemini…")  # noqa: E731
+            if mode == "Summarise":
+                text = summarise(cfg["client"], cfg["gen"], pages, style, lang, cb)
+            else:
+                text = translate(cfg["client"], cfg["gen"], pages, lang, cb)
+            bar.empty()
+            stem = f.name.rsplit(".", 1)[0]
+            st.session_state["sum_out"] = {
+                "text": text, "stem": f"{stem}_{'summary' if mode == 'Summarise' else lang.split()[0].lower()}",
+                "rtl": lang in RTL_LANGUAGES, "pdf": None,
+                "title": f"{'Summary' if mode == 'Summarise' else 'Translation'} - {stem}",
+            }
+            if n_ocr:
+                st.info(f"{n_ocr} page(s) had no text layer and were read with Gemini OCR.")
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Failed: {e}")
+
+    out = st.session_state.get("sum_out")
+    if out:
+        st.divider()
+        with st.container(border=True):
+            st.markdown(out["text"])
+        docx_bytes = markdown_to_docx(out["text"], out["rtl"], out["title"])
+        d1, d2, d3 = st.columns(3)
+        d1.download_button("Word (.docx)", docx_bytes, f"{out['stem']}.docx",
+                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                           icon=":material/download:")
+        d2.download_button("Markdown", out["text"], f"{out['stem']}.md", "text/markdown",
+                           icon=":material/download:")
+        if d3.button("Create PDF", icon=":material/picture_as_pdf:"):
+            try:
+                with st.spinner("Rendering PDF…"):
+                    out["pdf"] = to_pdf(f"{out['stem']}.docx", docx_bytes)[0][1]
+            except Exception as e:  # noqa: BLE001
+                st.error(f"PDF export needs LibreOffice: {e}")
+        if out.get("pdf"):
+            d3.download_button("Download PDF", out["pdf"], f"{out['stem']}.pdf", "application/pdf",
+                               icon=":material/download:")
+
+
+def render_tables(cfg: dict):
+    import pdfplumber
+
+    st.write("Tables are first read with pdfplumber (fast, free). Pages where it finds none can be "
+             "sent to Gemini as an image - handy for scanned pages and borderless tables.")
+    f = st.file_uploader("PDF file", type=["pdf"], key="tab_up")
+    c1, c2 = st.columns(2)
+    mode = c1.radio("Mode", ["Hybrid (AI only where pdfplumber finds nothing)",
+                             "AI on every selected page"])
+    pages_spec = c2.text_input("Pages (blank = all)", placeholder="e.g. 1-3, 7")
+    layout = st.radio("Excel layout", ["One sheet per table", "All tables on one sheet"], horizontal=True)
+
+    if st.button("Extract tables", type="primary", disabled=not f):
+        try:
+            data = f.getvalue()
+            doc = fitz.open(stream=data, filetype="pdf")
+            page_nos = parse_page_range(pages_spec, len(doc))
+            if not page_nos:
+                st.error("That page range is outside the document.")
+                st.stop()
+            found: list[dict] = []
+            ai_pages, errors = 0, []
+            bar = st.progress(0.0)
+            with pdfplumber.open(io.BytesIO(data)) as pl:
+                for i, pn in enumerate(page_nos, 1):
+                    bar.progress((i - 1) / len(page_nos), text=f"Page {pn} ({i}/{len(page_nos)})")
+                    local = [] if mode.startswith("AI on") else plumber_page_tables(pl.pages[pn - 1])
+                    for k, df in enumerate(local, 1):
+                        found.append({"name": f"P{pn}_T{k}", "df": df, "source": "pdfplumber", "page": pn})
+                    if not local:
+                        try:
+                            ai_pages += 1
+                            for k, (title, df) in enumerate(ai_page_tables(cfg["client"], cfg["gen"], doc[pn - 1]), 1):
+                                found.append({"name": f"P{pn}_T{k}" + (f" {title}" if title else ""),
+                                              "df": df, "source": "Gemini", "page": pn})
+                        except Exception as e:  # noqa: BLE001
+                            errors.append(f"page {pn}: {str(e)[:150]}")
+            bar.empty()
+            st.session_state["tab_out"] = {"tables": found, "stem": f.name.rsplit(".", 1)[0],
+                                           "ai_pages": ai_pages}
+            for e in errors:
+                st.warning(f"Gemini failed on {e}")
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Extraction failed: {e}")
+
+    out = st.session_state.get("tab_out")
+    if out:
+        tables = out["tables"]
+        if not tables:
+            st.warning("No tables found.")
+            return
+        n_ai = sum(t["source"] == "Gemini" for t in tables)
+        st.success(f"{len(tables)} table(s) found - {len(tables) - n_ai} by pdfplumber, {n_ai} by Gemini "
+                   f"({out['ai_pages']} page(s) sent to the model).")
+        st.download_button("Download Excel", tables_to_xlsx([dict(t) for t in tables], layout),
+                           f"{out['stem']}_tables.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           type="primary", icon=":material/download:")
+        for t in tables:
+            with st.expander(f"{t['name']} · page {t['page']} · {t['source']}", expanded=len(tables) <= 3):
+                st.dataframe(t["df"], width="stretch")
+
+
+AI_TOOLS = {
+    "chat": dict(title="Chat with PDF", icon="forum",
+                 desc="Ask questions about one or more PDFs. Answers cite file and page."),
+    "summarize": dict(title="Summarise / Translate", icon="translate",
+                      desc="Summarise or translate a PDF and export it as Word, PDF or Markdown."),
+    "tables": dict(title="Smart table extraction", icon="table_view",
+                   desc="Pull tables out of PDFs - including scans and borderless tables."),
+    "extract": dict(title="Extract data to JSON / Excel", icon="data_object",
+                    desc="Pull chosen fields out of invoices, receipts, CVs and certificates into a table, with a check for made-up values."),
+    "compare": dict(title="Compare two PDFs", icon="compare",
+                    desc="See exactly what changed between two versions, with marked-up copies. An AI summary is optional."),
+    "quiz": dict(title="Quiz & flashcards", icon="quiz",
+                 desc="Turn notes or a chapter into a quiz and flashcards. Export to Anki or Markdown."),
+}
+
+
+def render(tool: str, to_pdf: Callable):
+    """Entry point used by app.py. `tool` is a key of AI_TOOLS."""
+    meta = AI_TOOLS[tool]
+    st.header(f":material/{meta['icon']}: {meta['title']}")
+    cfg = gemini_settings()
+    if tool == "compare":              # the comparison itself is local; the key is only needed for the AI summary
+        import ai_more
+        return ai_more.render_compare(cfg)
+    _need_key(cfg)
+    if tool in ("extract", "quiz"):
+        import ai_more
+        return ai_more.render(tool, cfg)
+    if tool == "chat":
+        render_chat(cfg)
+    elif tool == "summarize":
+        render_summarize(cfg, to_pdf)
+    else:
+        render_tables(cfg)
