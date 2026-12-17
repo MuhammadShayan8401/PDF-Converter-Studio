@@ -21,6 +21,7 @@ import streamlit as st
 from PIL import Image
 
 import ai_tools
+import page_tools
 import ocr_tools
 import session_store
 import ui_pages
@@ -443,6 +444,13 @@ _add("PDF tools", metadata_page, "Edit metadata", "sell", "metadata",
      "Change the title, author and keywords inside a PDF, or strip all metadata.")
 _add("PDF tools", redact_page, "Redact PDF", "visibility_off", "redact",
      "Permanently remove sensitive text from a PDF.")
+
+_add("PDF tools", page_tools.merge_page, "Merge PDF", "call_merge", "merge",
+     "Combine several PDFs into one, in the order you choose.")
+_add("PDF tools", page_tools.organise_page, "Organise pages", "low_priority", "organise",
+     "Reorder, rotate and delete pages.")
+_add("PDF tools", page_tools.sign_page, "Sign PDF", "draw", "sign",
+     "Place a picture of your signature on a page.")
 
 for _key, _t in AI_TOOLS.items():
     _add("AI tools (Gemini)", _ai_fn(_key), _t["title"], _t["icon"], f"ai-{_key}", _t["desc"])
