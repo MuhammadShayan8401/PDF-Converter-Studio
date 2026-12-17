@@ -136,6 +136,42 @@ def retrieve(query_vec: np.ndarray, vecs: np.ndarray, k: int) -> list[int]:
     return list(np.argsort(-scores)[:k])
 
 
+def standalone_question(client, model: str, q: str, history: list[dict]) -> str:
+    """Rewrites a follow-up so it can be searched on its own. Falls back to the original question."""
+    if not history:
+        return q
+    hist = "\n".join(f"{m['role']}: {m['content']}" for m in history[-6:])
+    try:
+        out = generate(client, model,
+                       "Rewrite the last question so it makes sense on its own. Keep its language. "
+                       f"Return only the question.\n\n{hist}\n\nLast question: {q}")
+    except Exception:  # noqa: BLE001  - a failed rewrite must not block the answer
+        return q
+    return out.strip() or q
+
+
+def hybrid_retrieve(query: str, query_vec: np.ndarray, vecs: np.ndarray, chunks: list[dict], k: int) -> list[int]:
+    """Embedding search and BM25 keyword search, merged with Reciprocal Rank Fusion."""
+    if not chunks:
+        return []
+    docs = [re.findall(r"\w+", c["text"].lower()) for c in chunks]
+    lengths = np.array([len(d) for d in docs], dtype=float)
+    norm = 1.5 * (0.25 + 0.75 * lengths / (lengths.mean() or 1))
+    bm25 = np.zeros(len(docs))
+    for term in set(re.findall(r"\w+", query.lower())):
+        tf = np.array([d.count(term) for d in docs], dtype=float)
+        df = (tf > 0).sum()
+        bm25 += np.log(1 + (len(docs) - df + 0.5) / (df + 0.5)) * tf * 2.5 / (tf + norm)
+
+    score = np.zeros(len(docs))
+    for rank, i in enumerate(np.argsort(-(vecs @ query_vec), kind="stable")):
+        score[i] += 1 / (60 + rank)
+    for rank, i in enumerate(np.argsort(-bm25, kind="stable")):
+        if bm25[i] > 0:
+            score[i] += 1 / (60 + rank)
+    return [int(i) for i in np.argsort(-score, kind="stable")[:k]]
+
+
 CHAT_SYSTEM = (
     "You answer questions about the user's PDF documents using ONLY the numbered context "
     "excerpts provided. Cite the source after each claim like [file.pdf p.3]. If the answer "
@@ -448,7 +484,7 @@ def render_chat(cfg: dict):
     c1, c2 = st.columns(2)
     ocr = c1.checkbox("Use Gemini OCR for pages without text (scans)", value=True)
     top_k = c2.slider("Passages retrieved per question", 3, 12, 6)
-    sig = tuple((f.name, f.size) for f in files or [])
+    sig = (cfg["emb"], tuple((f.name, f.size) for f in files or []))
 
     if st.button("Build index", type="primary", disabled=not files):
         try:
@@ -477,7 +513,7 @@ def render_chat(cfg: dict):
 
     rag = st.session_state.get("rag")
     if rag and rag["sig"] != sig:
-        st.warning("The uploaded files changed since the index was built - click **Build index** again.")
+        st.warning("The files or embedding model changed since the index was built - click **Build index** again.")
     history = st.session_state.setdefault("chat", [])
 
     for m in history:
@@ -494,12 +530,15 @@ def render_chat(cfg: dict):
         st.rerun()
 
     q = st.chat_input("Ask something about your PDFs…", disabled=not rag)
-    if q and rag:
+    if q and rag and rag["sig"][0] != cfg["emb"]:
+        st.error("The embedding model changed - click **Build index** again.")
+    elif q and rag:
         with st.chat_message("user"):
             st.markdown(q)
         try:
-            qv = embed_texts(cfg["client"], cfg["emb"], [q], "RETRIEVAL_QUERY")[0]
-            idx = retrieve(qv, rag["vecs"], top_k)
+            search_q = standalone_question(cfg["client"], cfg["gen"], q, history)
+            qv = embed_texts(cfg["client"], cfg["emb"], [search_q], "RETRIEVAL_QUERY")[0]
+            idx = hybrid_retrieve(search_q, qv, rag["vecs"], rag["chunks"], top_k)
             excerpts = [rag["chunks"][i] for i in idx]
             prompt = build_chat_prompt(q, excerpts, history)
             with st.chat_message("assistant"):
@@ -647,6 +686,8 @@ AI_TOOLS = {
                     desc="Pull chosen fields out of invoices, receipts, CVs and certificates into a table, with a check for made-up values."),
     "compare": dict(title="Compare two PDFs", icon="compare",
                     desc="See exactly what changed between two versions, with marked-up copies. An AI summary is optional."),
+    "report": dict(title="Report to Excel", icon="table_chart",
+                   desc="Describe the sheet you want from your reports, such as dashboard vs real idle time."),
     "quiz": dict(title="Quiz & flashcards", icon="quiz",
                  desc="Turn notes or a chapter into a quiz and flashcards. Export to Anki or Markdown."),
 }
@@ -664,6 +705,9 @@ def render(tool: str, to_pdf: Callable):
     if tool in ("extract", "quiz"):
         import ai_more
         return ai_more.render(tool, cfg)
+    if tool == "report":
+        import reports
+        return reports.render_report(cfg)
     if tool == "chat":
         render_chat(cfg)
     elif tool == "summarize":
